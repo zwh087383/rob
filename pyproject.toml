@@ -1,0 +1,68 @@
+[project]
+name = "rag-system"
+version = "0.1.0"
+description = "Document parsing foundation for a RAG system."
+requires-python = ">=3.10"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[project.optional-dependencies]
+pdf = [
+    "pypdf>=4.0.0",
+]
+ocr = [
+    "pillow>=10.0.0",
+    "pytesseract>=0.3.10",
+]
+html = [
+    "beautifulsoup4>=4.12.0",
+]
+docling = [
+    "docling>=2.0.0",
+    "onnxruntime>=1.19.0",
+]
+unstructured = [
+    "unstructured[all-docs]>=0.16.0",
+    "python-magic-bin>=0.4.14; platform_system == 'Windows'",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+heavy = [
+    "beautifulsoup4>=4.12.0",
+    "docling>=2.0.0",
+    "onnxruntime>=1.19.0",
+    "unstructured[all-docs]>=0.16.0",
+    "python-magic-bin>=0.4.14; platform_system == 'Windows'",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+web = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9",
+]
+indexing = [
+    "openai>=1.0.0",
+    "chromadb>=0.5.0",
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
+    "requests>=2.31.0",
+]
+rag = [
+    "openai>=1.0.0",
+    "chromadb>=0.5.0",
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
+    "requests>=2.31.0",
+]
+test = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
