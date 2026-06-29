@@ -7,6 +7,9 @@ from rag_system.settings import (
     DEFAULT_CONVERSATION_MAX_ROUNDS,
     DEFAULT_EMBEDDING_DIMENSIONS,
     DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_RATE,
+    DEFAULT_TTS_VOICE,
     SettingsStore,
 )
 
@@ -21,6 +24,9 @@ def test_missing_settings_file_returns_defaults_without_api_key(tmp_path, monkey
     assert settings.embedding_model == DEFAULT_EMBEDDING_MODEL
     assert settings.embedding_dimensions == DEFAULT_EMBEDDING_DIMENSIONS
     assert settings.conversation_max_rounds == DEFAULT_CONVERSATION_MAX_ROUNDS
+    assert settings.stt_model == DEFAULT_STT_MODEL
+    assert settings.tts_voice == DEFAULT_TTS_VOICE
+    assert settings.tts_rate == DEFAULT_TTS_RATE
     assert settings.has_api_key is False
     assert settings.api_key_source == "none"
 

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from rag_system.generation.context import build_evidence_chunks, citation_from_evidence
 from rag_system.generation.deepseek_chat import (
@@ -14,9 +14,37 @@ from rag_system.generation.deepseek_chat import (
 from rag_system.generation.guard import direct_answer_for_query
 from rag_system.generation.history import ConversationHistory, half_history_rounds
 from rag_system.generation.intent_router import DeepSeekIntentRouter, IntentRouter, fallback_intent
-from rag_system.generation.models import AnswerResult, Citation, ConversationTurn, IntentRouteResult
+from rag_system.generation.models import AnswerResult, Citation, ConversationTurn, EvidenceChunk, IntentRouteResult
+from rag_system.indexing.models import SearchResult
 from rag_system.indexing.service import IndexingService
+from rag_system.retrieval.query_rewrite import QueryRewriteResult
 from rag_system.settings import SettingsStore
+
+
+LOW_RERANK_THRESHOLD = 0.35
+LOW_RRF_THRESHOLD = 0.012
+MIN_MATCHED_TOKEN_RATIO = 0.15
+HIGH_RERANK_THRESHOLD = 0.5
+SECOND_PASS_RESULT_MULTIPLIER = 2
+
+
+QualityLevel = Literal["high", "medium", "low"]
+
+
+@dataclass(slots=True)
+class RetrievalQuality:
+    level: QualityLevel
+    should_retry: bool
+    reasons: list[str]
+    metrics: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "should_retry": self.should_retry,
+            "reasons": self.reasons,
+            "metrics": self.metrics,
+        }
 
 
 class AnswerGenerationService:
@@ -76,10 +104,15 @@ class AnswerGenerationService:
             self.conversation_history.append(cleaned, generated.answer)
             return result
         context_top_k = max(1, min(top_k or self.context_top_k, 4))
-        indexing_service = self._indexing_service()
         retrieval_query = intent.standalone_query or cleaned
-        rewrite, results = indexing_service.search_with_rewrite(retrieval_query, top_k=context_top_k)
-        evidence = build_evidence_chunks(results, max_items=context_top_k)
+        rewrite, results, evidence, retrieval = self._retrieve_context(
+            query=cleaned,
+            retrieval_query=retrieval_query,
+            intent=intent,
+            context_top_k=context_top_k,
+            history_rounds=len(history),
+            router_history_rounds=len(router_history),
+        )
         generated = self._answer_client().generate(cleaned, evidence, history=history)
         citations = _ground_citations(generated.citation_ids, evidence)
         result = AnswerResult(
@@ -89,15 +122,7 @@ class AnswerGenerationService:
             evidence=evidence,
             model=self._answer_client().model,
             confidence=generated.confidence,
-            retrieval={
-                "rewrite": rewrite.to_dict(),
-                "results": [asdict(result) for result in results],
-                "context_top_k": context_top_k,
-                "intent": intent.to_dict(),
-                "retrieval_query": retrieval_query,
-                "history_rounds": len(history),
-                "router_history_rounds": len(router_history),
-            },
+            retrieval=retrieval,
         )
         self.conversation_history.append(cleaned, generated.answer)
         return result
@@ -180,19 +205,15 @@ class AnswerGenerationService:
             yield {"type": "final", "result": result.to_dict()}
             return
         context_top_k = max(1, min(top_k or self.context_top_k, 4))
-        indexing_service = self._indexing_service()
         retrieval_query = intent.standalone_query or cleaned
-        rewrite, results = indexing_service.search_with_rewrite(retrieval_query, top_k=context_top_k)
-        evidence = build_evidence_chunks(results, max_items=context_top_k)
-        retrieval = {
-            "rewrite": rewrite.to_dict(),
-            "results": [asdict(result) for result in results],
-            "context_top_k": context_top_k,
-            "intent": intent.to_dict(),
-            "retrieval_query": retrieval_query,
-            "history_rounds": len(history),
-            "router_history_rounds": len(router_history),
-        }
+        rewrite, results, evidence, retrieval = self._retrieve_context(
+            query=cleaned,
+            retrieval_query=retrieval_query,
+            intent=intent,
+            context_top_k=context_top_k,
+            history_rounds=len(history),
+            router_history_rounds=len(router_history),
+        )
         client = self._answer_client()
         yield {
             "type": "meta",
@@ -230,6 +251,73 @@ class AnswerGenerationService:
         )
         self.conversation_history.append(cleaned, answer_text)
         yield {"type": "final", "result": result.to_dict()}
+
+    def _retrieve_context(
+        self,
+        *,
+        query: str,
+        retrieval_query: str,
+        intent: IntentRouteResult,
+        context_top_k: int,
+        history_rounds: int,
+        router_history_rounds: int,
+    ) -> tuple[QueryRewriteResult, list[SearchResult], list[EvidenceChunk], dict[str, Any]]:
+        indexing_service = self._indexing_service()
+        rewrite, first_results = indexing_service.search_with_rewrite(retrieval_query, top_k=context_top_k)
+        first_quality = _assess_retrieval_quality(first_results)
+        selected_results = first_results[:context_top_k]
+        final_quality = first_quality
+        second_pass: dict[str, Any] = {
+            "triggered": False,
+            "reason": "first_pass_sufficient",
+            "reasons": first_quality.reasons,
+        }
+
+        if first_quality.should_retry:
+            second_query = _build_second_pass_query(
+                user_query=query,
+                retrieval_query=retrieval_query,
+                rewrite=rewrite,
+                results=first_results,
+            )
+            second_top_k = min(max(context_top_k * SECOND_PASS_RESULT_MULTIPLIER, context_top_k + 2), 12)
+            second_pass = {
+                "triggered": True,
+                "reason": "low_retrieval_quality",
+                "reasons": first_quality.reasons,
+                "query": second_query,
+                "top_k": second_top_k,
+            }
+            try:
+                second_rewrite, second_results = indexing_service.search_with_rewrite(second_query, top_k=second_top_k)
+                merged_results = _merge_search_results(first_results, second_results, top_k=second_top_k)
+                selected_results = merged_results[:context_top_k]
+                final_quality = _assess_retrieval_quality(selected_results)
+                second_pass.update(
+                    {
+                        "rewrite": second_rewrite.to_dict(),
+                        "result_count": len(second_results),
+                        "merged_count": len(merged_results),
+                        "quality_after": final_quality.to_dict(),
+                    }
+                )
+            except Exception as exc:
+                second_pass.update({"error": str(exc)})
+
+        evidence = build_evidence_chunks(selected_results, max_items=context_top_k)
+        retrieval = {
+            "rewrite": rewrite.to_dict(),
+            "results": [asdict(result) for result in selected_results],
+            "context_top_k": context_top_k,
+            "intent": intent.to_dict(),
+            "retrieval_query": retrieval_query,
+            "history_rounds": history_rounds,
+            "router_history_rounds": router_history_rounds,
+            "quality": final_quality.to_dict(),
+            "first_pass_quality": first_quality.to_dict(),
+            "second_pass": second_pass,
+        }
+        return rewrite, selected_results, evidence, retrieval
 
     def _indexing_service(self) -> IndexingService:
         if self.indexing_service is None:
@@ -327,3 +415,216 @@ def _stream_confidence(answer: str, *, citation_count: int) -> str:
     if "没有找到足够证据" in answer or "证据不足" in answer:
         return "low"
     return "low"
+
+
+def _assess_retrieval_quality(results: list[SearchResult]) -> RetrievalQuality:
+    if not results:
+        return RetrievalQuality(
+            level="low",
+            should_retry=True,
+            reasons=["no_results"],
+            metrics={"result_count": 0},
+        )
+
+    top = results[0]
+    metadata = top.metadata
+    rerank_score = _optional_float(metadata.get("rerank_score"))
+    rrf_score = _optional_float(metadata.get("rrf_score")) or float(top.score or 0.0)
+    matched_token_ratio = _optional_float(metadata.get("matched_token_ratio")) or 0.0
+    matched_token_count = _optional_int(metadata.get("matched_token_count")) or 0
+    route_count = _optional_int(metadata.get("route_count")) or _route_count_from_metadata(metadata)
+    retrieval_source = str(metadata.get("retrieval_source") or "unknown")
+    hybrid_count = sum(1 for result in results if result.metadata.get("retrieval_source") == "hybrid")
+    top2_rerank_score = _optional_float(results[1].metadata.get("rerank_score")) if len(results) > 1 else None
+    rerank_margin = _score_margin(rerank_score, top2_rerank_score)
+    metrics = {
+        "result_count": len(results),
+        "top_rerank_score": rerank_score,
+        "top_rrf_score": round(rrf_score, 6),
+        "top_matched_token_ratio": round(matched_token_ratio, 6),
+        "top_matched_token_count": matched_token_count,
+        "top_route_count": route_count,
+        "top_retrieval_source": retrieval_source,
+        "hybrid_count": hybrid_count,
+        "top2_rerank_score": top2_rerank_score,
+        "rerank_margin": rerank_margin,
+        "thresholds": {
+            "low_rerank": LOW_RERANK_THRESHOLD,
+            "high_rerank": HIGH_RERANK_THRESHOLD,
+            "low_rrf": LOW_RRF_THRESHOLD,
+            "min_matched_token_ratio": MIN_MATCHED_TOKEN_RATIO,
+        },
+    }
+
+    reasons: list[str] = []
+    if rerank_score is not None:
+        if rerank_score < LOW_RERANK_THRESHOLD:
+            reasons.append("low_rerank_score")
+    elif rrf_score < LOW_RRF_THRESHOLD:
+        reasons.append("low_rrf_score_without_rerank")
+
+    single_route_is_weak = (
+        rerank_score is not None
+        and rerank_score < LOW_RERANK_THRESHOLD
+    ) or (
+        rerank_score is None
+        and rrf_score < LOW_RRF_THRESHOLD
+    )
+    if route_count <= 1 and matched_token_ratio < 0.1 and hybrid_count == 0 and single_route_is_weak:
+        reasons.append("single_route_and_weak_token_match")
+
+    should_retry = bool(reasons)
+    if should_retry:
+        return RetrievalQuality(level="low", should_retry=True, reasons=reasons, metrics=metrics)
+
+    if rerank_score is not None and rerank_score >= HIGH_RERANK_THRESHOLD:
+        return RetrievalQuality(level="high", should_retry=False, reasons=["strong_top_result"], metrics=metrics)
+
+    return RetrievalQuality(level="medium", should_retry=False, reasons=["usable_results"], metrics=metrics)
+
+
+def _build_second_pass_query(
+    *,
+    user_query: str,
+    retrieval_query: str,
+    rewrite: QueryRewriteResult,
+    results: list[SearchResult],
+) -> str:
+    terms = _unique_terms(
+        [
+            user_query,
+            retrieval_query,
+            *rewrite.rewritten_queries,
+            *rewrite.keywords,
+            rewrite.intent,
+            *[_metadata_term(result, "source_name") for result in results[:3]],
+            *[_metadata_term(result, "heading_path") for result in results[:3]],
+            *[_metadata_term(result, "heading") for result in results[:3]],
+            *_matched_token_terms(results[:3]),
+        ],
+        limit=24,
+    )
+    return "\n".join(
+        [
+            f"原始问题：{user_query}",
+            f"独立检索问题：{retrieval_query}",
+            "第一次检索置信度偏低，请扩大召回。",
+            "补充检索词：" + " / ".join(terms),
+            "同时考虑同义表达、文件名、标题、页码、OCR 文本、表格文字和中英文缩写。",
+        ]
+    )
+
+
+def _merge_search_results(
+    first_results: list[SearchResult],
+    second_results: list[SearchResult],
+    *,
+    top_k: int,
+) -> list[SearchResult]:
+    by_key: dict[str, SearchResult] = {}
+    passes: dict[str, set[str]] = {}
+    for pass_name, result_set in (("first", first_results), ("second", second_results)):
+        for result in result_set:
+            key = _result_identity(result)
+            existing = by_key.get(key)
+            if existing is None or _result_quality_key(result) > _result_quality_key(existing):
+                by_key[key] = result
+            passes.setdefault(key, set()).add(pass_name)
+
+    merged = list(by_key.values())
+    for result in merged:
+        key = _result_identity(result)
+        result.metadata = {
+            **result.metadata,
+            "retrieval_passes": sorted(passes.get(key, set())),
+            "second_pass_candidate": "second" in passes.get(key, set()),
+        }
+    merged.sort(key=_result_quality_key, reverse=True)
+    return merged[:top_k]
+
+
+def _result_quality_key(result: SearchResult) -> tuple[float, float, float, float, float]:
+    metadata = result.metadata
+    rerank_score = _optional_float(metadata.get("rerank_score"))
+    rrf_score = _optional_float(metadata.get("rrf_score")) or float(result.score or 0.0)
+    matched_token_ratio = _optional_float(metadata.get("matched_token_ratio")) or 0.0
+    route_count = float(_optional_int(metadata.get("route_count")) or _route_count_from_metadata(metadata))
+    source_bonus = 1.0 if metadata.get("retrieval_source") == "hybrid" else 0.0
+    if rerank_score is None:
+        rerank_score = -1.0
+    return (float(rerank_score), source_bonus, matched_token_ratio, route_count, rrf_score)
+
+
+def _result_identity(result: SearchResult) -> str:
+    metadata = result.metadata
+    text_hash = str(metadata.get("text_hash") or "").strip()
+    if text_hash:
+        return f"text:{text_hash}"
+    if result.id:
+        return f"id:{result.id}"
+    return f"text:{hash(result.text)}"
+
+
+def _metadata_term(result: SearchResult, key: str) -> str:
+    value = result.metadata.get(key)
+    return str(value or "").strip()
+
+
+def _matched_token_terms(results: list[SearchResult]) -> list[str]:
+    terms: list[str] = []
+    for result in results:
+        for item in result.explanation.get("matched_tokens") or []:
+            if isinstance(item, dict):
+                terms.append(str(item.get("token") or ""))
+    return terms
+
+
+def _unique_terms(values: list[str], *, limit: int) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        for item in str(value or "").replace("\n", " ").split("/"):
+            cleaned = " ".join(item.strip().split())
+            key = cleaned.casefold()
+            if not cleaned or key in seen:
+                continue
+            seen.add(key)
+            terms.append(cleaned)
+            if len(terms) >= limit:
+                return terms
+    return terms
+
+
+def _route_count_from_metadata(metadata: dict[str, Any]) -> int:
+    route_details = metadata.get("route_details")
+    if isinstance(route_details, list):
+        return len(route_details)
+    routes = metadata.get("routes")
+    if isinstance(routes, list):
+        return len(routes)
+    return sum(1 for key in ("vector_rank", "bm25_rank", "sparse_rank") if metadata.get(key))
+
+
+def _score_margin(top_score: float | None, second_score: float | None) -> float | None:
+    if top_score is None or second_score is None:
+        return None
+    denominator = max(abs(top_score), 1e-6)
+    return round((top_score - second_score) / denominator, 6)
+
+
+def _optional_float(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_int(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None

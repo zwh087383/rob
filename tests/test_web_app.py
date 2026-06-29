@@ -11,6 +11,7 @@ from rag_system.indexing import BM25Index, ImageIndexingService, IndexingService
 from rag_system.indexing.manifest import IndexManifest
 from rag_system.parsing.models import ParsedAsset, ParsedDocument
 from rag_system.settings import SettingsStore
+from rag_system.voice import VoiceStatus
 import rag_system.web.app as web_app
 
 
@@ -58,13 +59,30 @@ def test_web_page_has_default_auto_index_toggle() -> None:
     assert "/api/answer/stream" in response.text
     assert 'id="page-chat"' in response.text
     assert 'id="page-docs"' in response.text
+    assert 'id="page-manage"' in response.text
     assert 'id="page-settings"' in response.text
     assert 'data-page="chat"' in response.text
     assert 'data-page="docs"' in response.text
+    assert 'data-page="manage"' in response.text
     assert 'data-page="settings"' in response.text
+    assert "/api/documents" in response.text
+    assert "loadDocuments" in response.text
     assert "chatInput" in response.text
     assert "chatSendBtn" in response.text
     assert "renderAnswerCitations" in response.text
+    assert "renderAnswerProvenance" in response.text
+    assert "renderRetrievalQuality" in response.text
+    assert "retrieval.quality" in response.text
+    assert "second_pass" in response.text
+    assert "inline-citation" in response.text
+    assert "voiceMicBtn" in response.text
+    assert "autoSpeakBtn" in response.text
+    assert "/api/voice/status" in response.text
+    assert "/api/voice/stt" in response.text
+    assert "/api/voice/tts" in response.text
+    assert "encodeWav" in response.text
+    assert "startVoiceRecording" in response.text
+    assert "playTTS" in response.text
     assert "本地直答，无需引用来源" in response.text
     assert ".app-page.chat-page.active" in response.text
     assert "overscroll-behavior: contain" in response.text
@@ -229,6 +247,28 @@ def test_web_settings_test_deepseek_api_key_does_not_expose_full_key(tmp_path, m
     assert full_key not in response.text
 
 
+def test_web_voice_status_stt_and_tts_endpoints(monkeypatch) -> None:
+    fake_voice = FakeVoiceService()
+    monkeypatch.setattr(web_app, "voice_service_factory", lambda: fake_voice)
+    client = TestClient(app)
+
+    status_response = client.get("/api/voice/status")
+    stt_response = client.post(
+        "/api/voice/stt",
+        files={"audio": ("recording.wav", b"fake-wav", "audio/wav")},
+    )
+    tts_response = client.post("/api/voice/tts", json={"text": "朗读这句话"})
+
+    assert status_response.status_code == 200
+    assert status_response.json()["stt_available"] is True
+    assert stt_response.status_code == 200
+    assert stt_response.json()["text"] == "语音问题"
+    assert fake_voice.last_stt_filename == "recording.wav"
+    assert tts_response.status_code == 200
+    assert tts_response.json() == {"audio": "ZmFrZS1tcDM=", "format": "mp3"}
+    assert fake_voice.last_tts_text == "朗读这句话"
+
+
 class FakeEmbeddingClient:
     model = "text-embedding-v4"
     dimensions = 4
@@ -254,6 +294,32 @@ class FakeImageEmbeddingClient:
 
     def embed_images(self, image_paths: list) -> list[list[float]]:
         return [[1.0, 0.0] + [0.0] * 2046 for _ in image_paths]
+
+
+class FakeVoiceService:
+    def __init__(self) -> None:
+        self.last_tts_text = ""
+        self.last_stt_filename = ""
+
+    def status(self):
+        return VoiceStatus(
+            voice_available=True,
+            stt_available=True,
+            tts_available=True,
+            stt_model="base",
+            tts_voice="zh-CN-XiaoxiaoNeural",
+            tts_rate="+0%",
+            errors=[],
+        )
+
+    def speech_to_text(self, audio_bytes: bytes, *, filename: str):
+        self.last_stt_filename = filename
+        assert audio_bytes
+        return "语音问题"
+
+    def text_to_speech(self, text: str):
+        self.last_tts_text = text
+        return b"fake-mp3"
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [[1.0, 0.0] + [0.0] * 2046 for _ in texts]
@@ -307,6 +373,72 @@ def test_web_index_job_stats_and_search(tmp_path, monkeypatch) -> None:
     assert "alpha searchable content" in search_payload["results"][0]["text"]
     assert search_payload["results"][0]["metadata"]["retrieval_source"] in {"vector", "hybrid"}
     assert search_payload["results"][0]["explanation"]["query_tokens"] == ["alpha"]
+
+
+def test_web_document_management_list_disable_enable_and_delete(tmp_path, monkeypatch) -> None:
+    settings_path = tmp_path / "settings.json"
+    store = SettingsStore(settings_path)
+    store.save_api_key("sk-web-documents-12345678")
+    index_service = IndexingService(
+        settings_store=store,
+        vector_store=InMemoryVectorStore(),
+        manifest=IndexManifest(tmp_path / "index.sqlite3"),
+        embedding_client=FakeEmbeddingClient(),
+        bm25_index=BM25Index(tmp_path / "bm25.sqlite3"),
+    )
+
+    class FakeImageManagementService:
+        def list_document_images(self, document_id: str) -> list[dict]:
+            return []
+
+        def delete_document_images(self, document_id: str) -> dict:
+            return {"document_id": document_id, "image_vectors": 0}
+
+    monkeypatch.setattr(web_app, "settings_store", store)
+    monkeypatch.setattr(web_app, "indexing_service_factory", lambda: index_service)
+    monkeypatch.setattr(web_app, "image_indexing_service_factory", lambda: FakeImageManagementService())
+    client = TestClient(app)
+
+    parse_response = client.post(
+        "/api/parse",
+        files=[("files", ("managed.txt", b"alpha managed document", "text/plain"))],
+    )
+    assert parse_response.status_code == 200
+    parse_job_id = parse_response.json()["job_id"]
+    index_response = client.post(f"/api/index/jobs/{parse_job_id}")
+    assert index_response.status_code == 200
+
+    documents_response = client.get("/api/documents")
+    assert documents_response.status_code == 200
+    documents = documents_response.json()["documents"]
+    assert len(documents) == 1
+    document_id = documents[0]["document_id"]
+    assert documents[0]["enabled"] is True
+    assert documents[0]["index_status"] == "success"
+
+    detail_response = client.get(f"/api/documents/{document_id}")
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert detail["document"]["source_name"] == "managed.txt"
+    assert detail["chunks"][0]["text"] == "alpha managed document"
+
+    disabled_response = client.patch(f"/api/documents/{document_id}", json={"enabled": False})
+    assert disabled_response.status_code == 200
+    assert disabled_response.json()["document"]["enabled"] is False
+    disabled_search = client.post("/api/search", json={"query": "alpha", "top_k": 1})
+    assert disabled_search.status_code == 200
+    assert disabled_search.json()["results"] == []
+
+    enabled_response = client.patch(f"/api/documents/{document_id}", json={"enabled": True})
+    assert enabled_response.status_code == 200
+    enabled_search = client.post("/api/search", json={"query": "alpha", "top_k": 1})
+    assert enabled_search.status_code == 200
+    assert enabled_search.json()["results"]
+
+    delete_response = client.delete(f"/api/documents/{document_id}")
+    assert delete_response.status_code == 200
+    assert delete_response.json()["deleted"]["text_vectors"] == 1
+    assert client.get("/api/documents").json()["documents"] == []
 
 
 def test_web_answer_endpoint_returns_answer_and_grounded_citations(tmp_path, monkeypatch) -> None:

@@ -15,6 +15,21 @@ class IndexedDocument:
     model: str
     dimensions: int
     indexed_at: str
+    file_type: str = ""
+    file_size: int = 0
+    status: str = "indexed"
+    parse_status: str = "success"
+    index_status: str = "success"
+    image_index_status: str = "unknown"
+    enabled: bool = True
+    bm25_count: int = 0
+    sparse_count: int = 0
+    image_count: int = 0
+    image_vector_count: int = 0
+    cache_key: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    last_error: str = ""
 
 
 @dataclass(slots=True)

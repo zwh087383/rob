@@ -81,7 +81,13 @@ class BM25Index:
         self._loaded = False
         return len(rows)
 
-    def search(self, query: str, top_k: int = 5) -> tuple[list[str], list[BM25Hit]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        excluded_document_ids: set[str] | None = None,
+    ) -> tuple[list[str], list[BM25Hit]]:
         query_tokens = tokenize(query)
         if not query_tokens:
             return [], []
@@ -89,9 +95,14 @@ class BM25Index:
         if not self._documents or self._bm25 is None:
             return query_tokens, []
 
+        excluded = excluded_document_ids or set()
         scores = self._bm25.get_scores(query_tokens)
         ranked = sorted(
-            ((index, float(score)) for index, score in enumerate(scores) if float(score) > 0.0),
+            (
+                (index, float(score))
+                for index, score in enumerate(scores)
+                if float(score) > 0.0 and str(self._documents[index]["metadata"].get("document_id") or "") not in excluded
+            ),
             key=lambda item: item[1],
             reverse=True,
         )[: max(1, top_k)]
@@ -116,6 +127,42 @@ class BM25Index:
         with self._connect() as conn:
             row = conn.execute("select count(*) from bm25_chunks").fetchone()
         return int(row[0])
+
+    def count_document(self, document_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("select count(*) from bm25_chunks where document_id = ?", (document_id,)).fetchone()
+        return int(row[0])
+
+    def delete_document(self, document_id: str) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute("delete from bm25_chunks where document_id = ?", (document_id,))
+        self._loaded = False
+        return int(cursor.rowcount or 0)
+
+    def list_document_chunks(self, document_id: str) -> list[BM25Hit]:
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                select id, text, metadata_json, tokens_json
+                from bm25_chunks
+                where document_id = ?
+                order by indexed_at asc, id asc
+                """,
+                (document_id,),
+            ).fetchall()
+        chunks: list[BM25Hit] = []
+        for row in rows:
+            chunks.append(
+                BM25Hit(
+                    id=str(row["id"]),
+                    text=str(row["text"] or ""),
+                    score=0.0,
+                    metadata=_loads_json_dict(row["metadata_json"]),
+                    tokens=_loads_json_list(row["tokens_json"]),
+                )
+            )
+        return chunks
 
     def _load(self) -> None:
         if self._loaded:

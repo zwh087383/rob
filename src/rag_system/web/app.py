@@ -16,8 +16,9 @@ from pydantic import BaseModel
 
 from rag_system.generation import AnswerGenerationService, ConversationHistory
 from rag_system.indexing import ImageIndexingService, IndexingService, MissingApiKeyError
+from rag_system.indexing.document_ids import document_id_for_file, document_id_for_document
 from rag_system.parsing import ParsingService
-from rag_system.parsing.cache import parsed_document_from_dict
+from rag_system.parsing.cache import file_sha256, parsed_document_from_dict
 from rag_system.settings import (
     SettingsStore,
     mask_api_key,
@@ -25,6 +26,7 @@ from rag_system.settings import (
     validate_chunking,
     validate_conversation_max_rounds,
 )
+from rag_system.voice import VoiceDependencyError, VoiceInputError, VoiceService
 
 
 DATA_DIR = Path("data")
@@ -60,6 +62,10 @@ def answer_generation_service_factory() -> AnswerGenerationService:
     )
 
 
+def voice_service_factory() -> VoiceService:
+    return VoiceService(settings_store=settings_store)
+
+
 class ApiKeyPayload(BaseModel):
     api_key: str
 
@@ -85,6 +91,14 @@ class SearchPayload(BaseModel):
 class AnswerPayload(BaseModel):
     query: str
     top_k: int = 4
+
+
+class TTSPayload(BaseModel):
+    text: str
+
+
+class DocumentEnabledPayload(BaseModel):
+    enabled: bool
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -312,6 +326,114 @@ def get_index_stats() -> JSONResponse:
     return JSONResponse(stats)
 
 
+@app.get("/api/documents")
+def list_documents() -> JSONResponse:
+    service = indexing_service_factory()
+    documents = [asdict(document) for document in service.list_documents()]
+    return JSONResponse({"documents": documents})
+
+
+@app.get("/api/documents/{document_id}")
+def get_document_detail(document_id: str) -> JSONResponse:
+    service = indexing_service_factory()
+    detail = service.get_document_detail(document_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    images = image_indexing_service_factory().list_document_images(document_id)
+    for image in images:
+        image_path = Path(str(image.get("metadata", {}).get("image_path") or ""))
+        image["image_data_url"] = _image_data_url(image_path)
+    detail["images"] = images
+    return JSONResponse(detail)
+
+
+@app.patch("/api/documents/{document_id}")
+def update_document_enabled(document_id: str, payload: DocumentEnabledPayload) -> JSONResponse:
+    service = indexing_service_factory()
+    document = service.set_document_enabled(document_id, payload.enabled)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return JSONResponse({"document": asdict(document)})
+
+
+@app.post("/api/documents/{document_id}/reparse")
+def reparse_document(document_id: str, background_tasks: BackgroundTasks) -> JSONResponse:
+    record = indexing_service_factory().manifest.get_document(document_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    source = Path(record.source)
+    if not source.exists():
+        raise HTTPException(status_code=404, detail="Source file not found")
+    settings = settings_store.load()
+    job_id = uuid.uuid4().hex
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "total": 1,
+            "results": [],
+            "errors": [],
+            "chunking": {
+                "chunk_size": settings.chunk_size,
+                "chunk_overlap": settings.chunk_overlap,
+            },
+            "source": "document_reparse",
+            "document_id": document_id,
+        }
+    background_tasks.add_task(_run_parse_job, job_id, [source], settings.chunk_size, settings.chunk_overlap)
+    return JSONResponse({"job_id": job_id, "status": "queued"})
+
+
+@app.post("/api/documents/{document_id}/reindex")
+def reindex_document(document_id: str, background_tasks: BackgroundTasks) -> JSONResponse:
+    record = indexing_service_factory().manifest.get_document(document_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    source = Path(record.source)
+    if not source.exists():
+        raise HTTPException(status_code=404, detail="Source file not found")
+    if not settings_store.load().has_api_key:
+        raise HTTPException(status_code=400, detail="璇峰厛閰嶇疆鐧剧偧 API Key")
+
+    index_job_id = uuid.uuid4().hex
+    with _index_jobs_lock:
+        _index_jobs[index_job_id] = {
+            "index_job_id": index_job_id,
+            "parse_job_id": None,
+            "document_id": document_id,
+            "status": "queued",
+            "progress": 0,
+            "total": 1,
+            "results": [],
+            "errors": [],
+            "source": "document_reindex",
+        }
+    background_tasks.add_task(_run_reindex_document_job, index_job_id, document_id, source)
+    return JSONResponse({"index_job_id": index_job_id, "status": "queued"})
+
+
+@app.delete("/api/documents/{document_id}")
+def delete_document(document_id: str) -> JSONResponse:
+    service = indexing_service_factory()
+    record = service.manifest.get_document(document_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    image_deleted = image_indexing_service_factory().delete_document_images(document_id)
+    text_deleted = service.delete_document(document_id, remove_manifest=True)
+    artifacts = _delete_document_artifacts(record)
+    return JSONResponse(
+        {
+            "document_id": document_id,
+            "deleted": {
+                **text_deleted,
+                **image_deleted,
+                **artifacts,
+            },
+        }
+    )
+
+
 @app.post("/api/search")
 def search_index(payload: SearchPayload) -> JSONResponse:
     if not settings_store.load().has_api_key:
@@ -363,6 +485,36 @@ def answer_query_stream(payload: AnswerPayload) -> StreamingResponse:
             yield _json_line({"type": "error", "detail": str(exc)})
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson; charset=utf-8")
+
+
+@app.get("/api/voice/status")
+def get_voice_status() -> JSONResponse:
+    return JSONResponse(voice_service_factory().status().to_dict())
+
+
+@app.post("/api/voice/stt")
+async def voice_speech_to_text(audio: UploadFile = File(...)) -> JSONResponse:
+    try:
+        text = voice_service_factory().speech_to_text(
+            await audio.read(),
+            filename=audio.filename or "recording.wav",
+        )
+    except VoiceInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except VoiceDependencyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return JSONResponse({"text": text})
+
+
+@app.post("/api/voice/tts")
+def voice_text_to_speech(payload: TTSPayload) -> JSONResponse:
+    try:
+        audio_bytes = voice_service_factory().text_to_speech(payload.text)
+    except VoiceInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except VoiceDependencyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return JSONResponse({"audio": base64.b64encode(audio_bytes).decode("ascii"), "format": "mp3"})
 
 
 @app.post("/api/image-index/jobs/{job_id}")
@@ -453,6 +605,7 @@ def _run_parse_job(job_id: str, paths: list[Path], chunk_size: int, chunk_overla
     for index, path in enumerate(paths, start=1):
         try:
             document = service.parse_document(path)
+            indexing_service_factory().manifest.record_parsed_document(document)
             results.append(
                 {
                     "source": str(path),
@@ -462,6 +615,7 @@ def _run_parse_job(job_id: str, paths: list[Path], chunk_size: int, chunk_overla
             )
         except Exception as exc:
             errors.append({"source": str(path), "error": str(exc)})
+            _record_parse_failure(path, str(exc))
 
         with _jobs_lock:
             _jobs[job_id]["progress"] = index
@@ -487,8 +641,10 @@ def _run_index_job(index_job_id: str, source_results: list[dict[str, Any]]) -> N
             results.append(asdict(indexed))
         except MissingApiKeyError as exc:
             errors.append({"source": str(result.get("source", "")), "error": str(exc)})
+            _record_index_failure(document_payload, str(exc))
         except Exception as exc:
             errors.append({"source": str(result.get("source", "")), "error": str(exc)})
+            _record_index_failure(document_payload, str(exc))
 
         with _index_jobs_lock:
             _index_jobs[index_job_id]["progress"] = index
@@ -496,6 +652,52 @@ def _run_index_job(index_job_id: str, source_results: list[dict[str, Any]]) -> N
             _index_jobs[index_job_id]["errors"] = errors
 
     with _index_jobs_lock:
+        _index_jobs[index_job_id]["status"] = "completed" if not errors else "completed_with_errors"
+
+
+def _run_reindex_document_job(index_job_id: str, document_id: str, source_path: Path) -> None:
+    settings = settings_store.load()
+    parse_service = ParsingService.with_chunking(
+        backend="auto",
+        enable_cache=True,
+        cache_dir=CACHE_DIR,
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+        ocr_languages="eng+chi_sim",
+    )
+    text_service = indexing_service_factory()
+    image_service = image_indexing_service_factory()
+    with _index_jobs_lock:
+        _index_jobs[index_job_id]["status"] = "running"
+
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    try:
+        document = parse_service.parse_document(source_path)
+        new_document_id = document_id_for_document(document)
+        text_service.delete_document(document_id, remove_manifest=False)
+        image_service.delete_document_images(document_id)
+        indexed = text_service.index_document(document)
+        payload: dict[str, Any] = {"text_index": asdict(indexed)}
+        try:
+            image_indexed = image_service.index_document_images(document)
+            payload["image_index"] = asdict(image_indexed)
+        except ValueError as exc:
+            payload["image_index"] = {"status": "skipped", "message": str(exc)}
+        results.append(payload)
+        if new_document_id != document_id:
+            text_service.manifest.delete_document(document_id)
+    except MissingApiKeyError as exc:
+        errors.append({"source": str(source_path), "error": str(exc)})
+        text_service.manifest.update_index_error(document_id, str(exc))
+    except Exception as exc:
+        errors.append({"source": str(source_path), "error": str(exc)})
+        text_service.manifest.update_index_error(document_id, str(exc))
+
+    with _index_jobs_lock:
+        _index_jobs[index_job_id]["progress"] = 1
+        _index_jobs[index_job_id]["results"] = results
+        _index_jobs[index_job_id]["errors"] = errors
         _index_jobs[index_job_id]["status"] = "completed" if not errors else "completed_with_errors"
 
 
@@ -514,8 +716,10 @@ def _run_image_index_job(image_index_job_id: str, source_results: list[dict[str,
             results.append(asdict(indexed))
         except MissingApiKeyError as exc:
             errors.append({"source": str(result.get("source", "")), "error": str(exc)})
+            _record_image_index_failure(document_payload, str(exc))
         except Exception as exc:
             errors.append({"source": str(result.get("source", "")), "error": str(exc)})
+            _record_image_index_failure(document_payload, str(exc))
 
         with _image_index_jobs_lock:
             _image_index_jobs[image_index_job_id]["progress"] = index
@@ -524,6 +728,85 @@ def _run_image_index_job(image_index_job_id: str, source_results: list[dict[str,
 
     with _image_index_jobs_lock:
         _image_index_jobs[image_index_job_id]["status"] = "completed" if not errors else "completed_with_errors"
+
+
+def _record_parse_failure(path: Path, error: str) -> None:
+    try:
+        digest = file_sha256(path)
+    except Exception:
+        digest = ""
+    if not digest:
+        digest = uuid.uuid5(uuid.NAMESPACE_URL, str(path)).hex
+    document_id = document_id_for_file(path, digest)
+    indexing_service_factory().manifest.record_parse_failure(
+        document_id=document_id,
+        source=str(path),
+        source_name=path.name,
+        file_sha256=digest,
+        error=error,
+    )
+
+
+def _record_index_failure(document_payload: dict[str, Any], error: str) -> None:
+    try:
+        document = parsed_document_from_dict(document_payload)
+        document_id = document_id_for_document(document)
+    except Exception:
+        return
+    indexing_service_factory().manifest.update_index_error(document_id, error)
+
+
+def _record_image_index_failure(document_payload: dict[str, Any], error: str) -> None:
+    try:
+        document = parsed_document_from_dict(document_payload)
+        document_id = document_id_for_document(document)
+    except Exception:
+        return
+    indexing_service_factory().manifest.update_image_index(
+        document_id,
+        image_count=0,
+        image_vector_count=0,
+        status="failed",
+        error=error,
+    )
+
+
+def _delete_document_artifacts(record: Any) -> dict[str, Any]:
+    deleted_source = False
+    deleted_cache = False
+    source = Path(str(record.source))
+    try:
+        upload_root = UPLOAD_DIR.resolve()
+        resolved_source = source.resolve()
+        if source.exists() and _is_relative_to(resolved_source, upload_root):
+            source.unlink()
+            deleted_source = True
+            try:
+                if resolved_source.parent != upload_root and not any(resolved_source.parent.iterdir()):
+                    resolved_source.parent.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        deleted_source = False
+
+    cache_key = getattr(record, "cache_key", None)
+    if cache_key:
+        cache_path = CACHE_DIR / f"{cache_key}.json"
+        try:
+            if cache_path.exists():
+                cache_path.unlink()
+                deleted_cache = True
+        except OSError:
+            deleted_cache = False
+    return {"source_file": deleted_source, "parser_cache": deleted_cache}
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def _safe_filename(name: str) -> str:
@@ -704,7 +987,7 @@ HTML_PAGE = r"""<!doctype html>
     @keyframes blink { 50% { opacity: 0; } }
     .chat-composer {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
       align-items: end;
       gap: 10px;
       padding: 10px;
@@ -730,6 +1013,29 @@ HTML_PAGE = r"""<!doctype html>
       height: 44px;
       border-radius: 999px;
       padding: 0;
+    }
+    .chat-composer button.recording {
+      background: var(--pink);
+      color: #fff;
+      border-color: var(--pink);
+    }
+    .chat-composer button.enabled {
+      background: var(--cyan);
+      color: #07111e;
+      border-color: var(--cyan);
+    }
+    .chat-message-tools {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .chat-message-tools button {
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      padding: 0;
+      font-size: 14px;
     }
     .chat-status {
       color: var(--muted);
@@ -1046,6 +1352,22 @@ HTML_PAGE = r"""<!doctype html>
     .citation-card b { color: var(--text); }
     .citation-card code { color: var(--green); font-size: 12px; }
     .citation-card p { line-height: 1.55; }
+    .citation-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .citation-meta span {
+      display: inline-block;
+      margin-top: 0;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 2px 7px;
+      font-size: 12px;
+      color: var(--muted);
+      background: #111d31;
+    }
     .citation-badge {
       display: inline-block;
       border: 1px solid var(--cyan);
@@ -1053,6 +1375,26 @@ HTML_PAGE = r"""<!doctype html>
       color: var(--cyan);
       padding: 2px 6px;
       font-weight: 700;
+    }
+    .inline-citation {
+      display: inline-block;
+      border: 1px solid var(--cyan);
+      border-radius: 5px;
+      padding: 0 5px;
+      margin: 0 1px;
+      color: var(--cyan);
+      background: rgba(88, 211, 255, 0.08);
+      font-weight: 700;
+    }
+    .provenance-line {
+      margin-top: 10px;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      color: var(--muted);
+      background: #111d31;
+      font-size: 12px;
+      line-height: 1.55;
     }
     pre {
       margin: 0;
@@ -1068,16 +1410,85 @@ HTML_PAGE = r"""<!doctype html>
     th { background: #192943; }
     .diag { border-left: 3px solid var(--amber); padding: 10px 12px; background: var(--panel-2); margin-bottom: 8px; }
     .error { border-left-color: var(--pink); }
+    .document-layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+      gap: 16px;
+      min-height: calc(100vh - 110px);
+    }
+    .document-tools {
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+      border-bottom: 1px solid var(--line);
+      background: #10182a;
+    }
+    .document-tools input {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #0f1728;
+      color: var(--text);
+      padding: 10px 12px;
+      outline: none;
+    }
+    .document-list {
+      display: grid;
+      gap: 8px;
+      padding: 12px;
+      max-height: calc(100vh - 230px);
+      overflow: auto;
+    }
+    .document-row {
+      width: 100%;
+      text-align: left;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 10px;
+      display: grid;
+      gap: 6px;
+    }
+    .document-row.active { border-color: var(--cyan); }
+    .document-meta {
+      color: var(--muted);
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      width: fit-content;
+      min-height: 22px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      padding: 2px 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .badge.ok { border-color: var(--green); color: var(--green); }
+    .badge.warn { border-color: var(--amber); color: var(--amber); }
+    .badge.off, .badge.error { border-color: var(--pink); color: var(--pink); }
+    .document-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
     @media (max-width: 900px) {
       .topbar { grid-template-columns: 1fr; justify-items: stretch; }
       .app-nav { justify-self: start; }
       .topbar .status { justify-self: start; }
       .app-page { padding: 14px; }
       .layout { grid-template-columns: 1fr; }
+      .document-layout { grid-template-columns: 1fr; }
       .settings-page { grid-template-columns: 1fr; }
       .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .chat-composer { grid-template-columns: 1fr; }
-      .chat-composer button { width: 100%; border-radius: 8px; }
+      .chat-composer { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+      .chat-composer button { width: 44px; border-radius: 999px; }
     }
   </style>
 </head>
@@ -1088,6 +1499,7 @@ HTML_PAGE = r"""<!doctype html>
       <nav class="app-nav" aria-label="主导航">
         <button class="nav-btn active" data-page="chat">对话</button>
         <button class="nav-btn" data-page="docs">文档解析</button>
+        <button class="nav-btn" data-page="manage">文档管理</button>
         <button class="nav-btn" data-page="settings">配置</button>
       </nav>
       <div class="status" id="jobStatus">等待上传</div>
@@ -1102,7 +1514,9 @@ HTML_PAGE = r"""<!doctype html>
             </div>
           </div>
           <div class="chat-composer">
+            <button class="secondary" id="voiceMicBtn" title="语音输入" disabled>◉</button>
             <textarea id="chatInput" placeholder="询问你的知识库，例如：这份文档里图片 OCR 是怎么处理的？"></textarea>
+            <button class="secondary" id="autoSpeakBtn" title="自动朗读：关" disabled>♪</button>
             <button id="chatSendBtn" title="发送">↑</button>
           </div>
           <div class="chat-status" id="chatStatus">DeepSeek v4 flash / top4 chunks / 带引用回答</div>
@@ -1158,6 +1572,29 @@ HTML_PAGE = r"""<!doctype html>
           <div class="diag">上传后会在这里显示 sections、chunks、tables、assets 和诊断信息。</div>
         </div>
       </section>
+        </main>
+      </section>
+      <section class="app-page" id="page-manage">
+        <main class="document-layout">
+          <section class="panel">
+            <h2>文档库</h2>
+            <div class="document-tools">
+              <input id="documentFilterInput" type="text" placeholder="按文件名、类型、状态筛选" />
+              <div class="actions settings-actions">
+                <button class="secondary" id="refreshDocumentsBtn">刷新文档</button>
+              </div>
+              <div class="model-line" id="documentListStatus">正在读取文档列表</div>
+            </div>
+            <div class="document-list" id="documentList"></div>
+          </section>
+          <section class="panel results">
+            <div class="tabs">
+              <button class="tab active">文档详情</button>
+            </div>
+            <div class="content" id="documentDetail">
+              <div class="diag">选择左侧文档后，可以查看 chunks、图片、索引计数，并执行启用、禁用、重建、删除。</div>
+            </div>
+          </section>
         </main>
       </section>
       <section class="app-page" id="page-settings">
@@ -1229,11 +1666,14 @@ HTML_PAGE = r"""<!doctype html>
     const pages = {
       chat: document.getElementById('page-chat'),
       docs: document.getElementById('page-docs'),
+      manage: document.getElementById('page-manage'),
       settings: document.getElementById('page-settings')
     };
     const chatMessages = document.getElementById('chatMessages');
     const chatEmpty = document.getElementById('chatEmpty');
     const chatInput = document.getElementById('chatInput');
+    const voiceMicBtn = document.getElementById('voiceMicBtn');
+    const autoSpeakBtn = document.getElementById('autoSpeakBtn');
     const chatSendBtn = document.getElementById('chatSendBtn');
     const chatStatus = document.getElementById('chatStatus');
     const fileInput = document.getElementById('fileInput');
@@ -1283,7 +1723,13 @@ HTML_PAGE = r"""<!doctype html>
     const imageQueryName = document.getElementById('imageQueryName');
     const imageSearchBtn = document.getElementById('imageSearchBtn');
     const imageSearchResults = document.getElementById('imageSearchResults');
+    const documentFilterInput = document.getElementById('documentFilterInput');
+    const refreshDocumentsBtn = document.getElementById('refreshDocumentsBtn');
+    const documentListStatus = document.getElementById('documentListStatus');
+    const documentList = document.getElementById('documentList');
+    const documentDetail = document.getElementById('documentDetail');
     const AUTO_INDEX_STORAGE_KEY = 'rag.autoIndexUploads';
+    const AUTO_SPEAK_STORAGE_KEY = 'rag.autoSpeak';
     let selectedFiles = [];
     let currentJob = null;
     let currentJobPayload = null;
@@ -1293,12 +1739,22 @@ HTML_PAGE = r"""<!doctype html>
     let autoTextIndexStartedForJob = null;
     let autoImageIndexStartedForJob = null;
     let activeIndex = 0;
+    let documentsCache = [];
+    let activeDocumentId = null;
+    let voiceStatusPayload = null;
+    let isRecordingVoice = false;
+    let voiceRecorder = null;
+    let voiceStopTimer = null;
+    let currentVoiceAudio = null;
+    let autoSpeakEnabled = localStorage.getItem(AUTO_SPEAK_STORAGE_KEY) === '1';
 
     navButtons.forEach(button => {
       button.addEventListener('click', () => switchPage(button.dataset.page));
     });
 
     chatSendBtn.addEventListener('click', sendChatMessage);
+    voiceMicBtn.addEventListener('click', toggleVoiceRecording);
+    autoSpeakBtn.addEventListener('click', toggleAutoSpeak);
     chatInput.addEventListener('keydown', event => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
@@ -1317,6 +1773,9 @@ HTML_PAGE = r"""<!doctype html>
         jobStatus.textContent = currentJobPayload ? `${currentJobPayload.status} ${currentJobPayload.progress}/${currentJobPayload.total}` : '等待上传';
       } else if (pageName === 'chat') {
         jobStatus.textContent = '对话';
+      } else if (pageName === 'manage') {
+        jobStatus.textContent = '文档管理';
+        loadDocuments();
       } else {
         jobStatus.textContent = '配置';
       }
@@ -1371,6 +1830,9 @@ HTML_PAGE = r"""<!doctype html>
     answerBtn.addEventListener('click', answerIndex);
     imageIndexBtn.addEventListener('click', startImageIndexing);
     refreshImageStatsBtn.addEventListener('click', loadImageIndexStats);
+    refreshDocumentsBtn.addEventListener('click', loadDocuments);
+    documentFilterInput.addEventListener('input', () => renderDocumentList(documentsCache));
+    documentDetail.addEventListener('click', handleDocumentAction);
     imageSearchBtn.addEventListener('click', searchImages);
     imageSearchInput.addEventListener('change', () => {
       const file = imageSearchInput.files && imageSearchInput.files[0];
@@ -1389,8 +1851,11 @@ HTML_PAGE = r"""<!doctype html>
     });
     switchPage('chat');
     loadSettings();
+    applyAutoSpeakState();
+    loadVoiceStatus();
     loadIndexStats();
     loadImageIndexStats();
+    loadDocuments();
 
     async function loadSettings() {
       settingsStatus.textContent = '读取配置中';
@@ -1642,13 +2107,14 @@ HTML_PAGE = r"""<!doctype html>
       try {
         const response = await fetch(`/api/image-index/jobs/${currentImageIndexJob}`);
         const job = await readJsonResponse(response);
-        const vectorCount = (job.results || []).reduce((total, item) => total + (item.vector_count || 0), 0);
+        const vectorCount = (job.results || []).reduce((total, item) => total + indexResultVectorCount(item), 0);
         imageIndexStatus.textContent = `${job.status} ${job.progress}/${job.total}，已写入 ${vectorCount} 条图片向量`;
         if (job.status === 'queued' || job.status === 'running') {
           setTimeout(pollImageIndexJob, 1200);
         } else {
           renderImageIndexJob(job);
           loadImageIndexStats();
+          loadDocuments();
           updateImageIndexButtonState();
         }
       } catch (error) {
@@ -1703,6 +2169,7 @@ HTML_PAGE = r"""<!doctype html>
         } else {
           renderIndexJob(job);
           loadIndexStats();
+          loadDocuments();
           updateIndexButtonState();
         }
       } catch (error) {
@@ -1715,22 +2182,34 @@ HTML_PAGE = r"""<!doctype html>
       const results = job.results || [];
       const errors = job.errors || [];
       if (results.length) {
-        const totalVectors = results.reduce((total, item) => total + (item.vector_count || 0), 0);
+        const totalVectors = results.reduce((total, item) => total + indexResultVectorCount(item), 0);
+        const firstResult = normaliseIndexResult(results[0]);
         content.innerHTML = `
           <div class="summary">
             <div class="metric"><b>${results.length}</b><span>documents</span></div>
             <div class="metric"><b>${totalVectors}</b><span>vectors</span></div>
-            <div class="metric"><b>${escapeHtml(results[0].dimensions || '')}</b><span>dimensions</span></div>
-            <div class="metric"><b>${escapeHtml(results[0].model || '')}</b><span>model</span></div>
+            <div class="metric"><b>${escapeHtml(firstResult.dimensions || '')}</b><span>dimensions</span></div>
+            <div class="metric"><b>${escapeHtml(firstResult.model || '')}</b><span>model</span></div>
             <div class="metric"><b>${escapeHtml(job.status)}</b><span>status</span></div>
           </div>
           <h2>入库结果</h2>
-          ${results.map(result => `<div class="section"><div class="section-head"><span>${escapeHtml(result.source_name)}</span><span>${escapeHtml(result.document_id)}</span></div><pre>${escapeHtml(JSON.stringify(result, null, 2))}</pre></div>`).join('')}
+          ${results.map(result => {
+            const normalised = normaliseIndexResult(result);
+            return `<div class="section"><div class="section-head"><span>${escapeHtml(normalised.source_name || 'reindex')}</span><span>${escapeHtml(normalised.document_id || '')}</span></div><pre>${escapeHtml(JSON.stringify(result, null, 2))}</pre></div>`;
+          }).join('')}
           ${errors.map(error => `<div class="diag error">${escapeHtml(JSON.stringify(error, null, 2))}</div>`).join('')}
         `;
       } else if (errors.length) {
         content.innerHTML = errors.map(error => `<div class="diag error">${escapeHtml(JSON.stringify(error, null, 2))}</div>`).join('');
       }
+    }
+
+    function normaliseIndexResult(result) {
+      return result?.text_index || result || {};
+    }
+
+    function indexResultVectorCount(result) {
+      return Number(result?.vector_count || result?.text_index?.vector_count || 0);
     }
 
     async function loadIndexStats() {
@@ -1752,6 +2231,197 @@ HTML_PAGE = r"""<!doctype html>
         imageIndexStats.textContent = `图片 ${payload.image_count} 张 / 向量 ${payload.vector_count} 条 / ${payload.model} ${payload.dimensions}维`;
       } catch (error) {
         imageIndexStats.textContent = `图片索引统计读取失败：${error.message}`;
+      }
+    }
+
+    async function loadDocuments() {
+      documentListStatus.textContent = '读取文档列表中';
+      try {
+        const response = await fetch('/api/documents');
+        const payload = await readJsonResponse(response);
+        documentsCache = payload.documents || [];
+        documentListStatus.textContent = `文档 ${documentsCache.length} 个`;
+        renderDocumentList(documentsCache);
+        if (activeDocumentId && documentsCache.some(doc => doc.document_id === activeDocumentId)) {
+          loadDocumentDetail(activeDocumentId);
+        }
+      } catch (error) {
+        documentListStatus.textContent = `读取失败：${error.message}`;
+        documentList.innerHTML = `<div class="diag error">${escapeHtml(error.message)}</div>`;
+      }
+    }
+
+    function renderDocumentList(documents) {
+      const query = (documentFilterInput.value || '').trim().toLowerCase();
+      const filtered = documents.filter(document => {
+        const haystack = [
+          document.source_name,
+          document.file_type,
+          document.status,
+          document.parse_status,
+          document.index_status,
+          document.image_index_status,
+          document.document_id
+        ].join(' ').toLowerCase();
+        return !query || haystack.includes(query);
+      });
+      if (!filtered.length) {
+        documentList.innerHTML = '<div class="diag">没有匹配的文档</div>';
+        return;
+      }
+      documentList.innerHTML = filtered.map(document => `
+        <button class="document-row ${document.document_id === activeDocumentId ? 'active' : ''}" data-document-id="${escapeHtml(document.document_id)}">
+          <b>${escapeHtml(document.source_name || document.document_id)}</b>
+          <span>${renderStatusBadge(document.enabled ? document.status : 'disabled', document.enabled)}</span>
+          <span class="document-meta">
+            <span>${escapeHtml(document.file_type || '-')}</span>
+            <span>${formatBytes(Number(document.file_size || 0))}</span>
+            <span>chunks ${escapeHtml(document.chunk_count || 0)}</span>
+            <span>vectors ${escapeHtml(document.vector_count || 0)}</span>
+            <span>images ${escapeHtml(document.image_vector_count || 0)}</span>
+          </span>
+        </button>
+      `).join('');
+      documentList.querySelectorAll('.document-row').forEach(row => {
+        row.addEventListener('click', () => loadDocumentDetail(row.dataset.documentId));
+      });
+    }
+
+    function renderStatusBadge(status, enabled = true) {
+      if (!enabled || status === 'disabled') return '<span class="badge off">disabled</span>';
+      if (status === 'indexed' || status === 'success') return `<span class="badge ok">${escapeHtml(status)}</span>`;
+      if (status === 'failed') return `<span class="badge error">${escapeHtml(status)}</span>`;
+      return `<span class="badge warn">${escapeHtml(status || 'pending')}</span>`;
+    }
+
+    async function loadDocumentDetail(documentId) {
+      if (!documentId) return;
+      activeDocumentId = documentId;
+      renderDocumentList(documentsCache);
+      documentDetail.innerHTML = '<div class="diag">读取文档详情中</div>';
+      try {
+        const response = await fetch(`/api/documents/${encodeURIComponent(documentId)}`);
+        const payload = await readJsonResponse(response);
+        renderDocumentDetail(payload);
+      } catch (error) {
+        documentDetail.innerHTML = `<div class="diag error">读取详情失败：${escapeHtml(error.message)}</div>`;
+      }
+    }
+
+    function renderDocumentDetail(payload) {
+      const document = payload.document || {};
+      const chunks = payload.chunks || [];
+      const images = payload.images || [];
+      const counts = payload.counts || {};
+      documentDetail.innerHTML = `
+        <div class="document-actions">
+          <button class="secondary" data-doc-action="toggle" data-enabled="${document.enabled ? '0' : '1'}">${document.enabled ? '禁用检索' : '启用检索'}</button>
+          <button class="secondary" data-doc-action="reparse">重新解析</button>
+          <button class="secondary" data-doc-action="reindex">重新入库</button>
+          <button class="danger" data-doc-action="delete">删除文档</button>
+        </div>
+        <div class="summary">
+          <div class="metric"><b>${escapeHtml(document.chunk_count || 0)}</b><span>chunks</span></div>
+          <div class="metric"><b>${escapeHtml(document.vector_count || 0)}</b><span>text vectors</span></div>
+          <div class="metric"><b>${escapeHtml(counts.bm25_count || document.bm25_count || 0)}</b><span>BM25</span></div>
+          <div class="metric"><b>${escapeHtml(counts.sparse_count || document.sparse_count || 0)}</b><span>sparse</span></div>
+          <div class="metric"><b>${escapeHtml(document.image_vector_count || images.length || 0)}</b><span>image vectors</span></div>
+        </div>
+        <div class="section">
+          <div class="section-head"><span>${escapeHtml(document.source_name || '')}</span><span>${renderStatusBadge(document.enabled ? document.status : 'disabled', document.enabled)}</span></div>
+          <pre>${escapeHtml(JSON.stringify(document, null, 2))}</pre>
+        </div>
+        <h2>Chunks</h2>
+        ${chunks.slice(0, 30).map((chunk, index) => `
+          <div class="section">
+            <div class="section-head"><span>#${index + 1} ${escapeHtml(chunk.metadata?.chunk_id || chunk.id)}</span><span>${escapeHtml(chunk.metadata?.heading_path || chunk.metadata?.source_name || '')}</span></div>
+            <pre>${escapeHtml(chunk.text || '')}</pre>
+          </div>
+        `).join('') || '<div class="diag">没有可展示的 chunks</div>'}
+        <h2>Images</h2>
+        ${images.length ? `<div class="image-grid">${images.map(renderManagedImage).join('')}</div>` : '<div class="diag">没有已入库图片</div>'}
+      `;
+    }
+
+    function renderManagedImage(image) {
+      const metadata = image.metadata || {};
+      return `
+        <div class="image-card">
+          ${image.image_data_url ? `<img src="${image.image_data_url}" alt="">` : ''}
+          <div><b>${escapeHtml(metadata.source_name || image.id)}</b><br>${escapeHtml(metadata.origin || '')}<br>${escapeHtml(metadata.image_id || image.id)}</div>
+        </div>
+      `;
+    }
+
+    async function handleDocumentAction(event) {
+      const button = event.target.closest('[data-doc-action]');
+      if (!button || !activeDocumentId) return;
+      const action = button.dataset.docAction;
+      if (action === 'toggle') {
+        await updateDocumentEnabled(button.dataset.enabled === '1');
+      } else if (action === 'delete') {
+        await deleteActiveDocument();
+      } else if (action === 'reparse') {
+        await reparseActiveDocument();
+      } else if (action === 'reindex') {
+        await reindexActiveDocument();
+      }
+    }
+
+    async function updateDocumentEnabled(enabled) {
+      documentListStatus.textContent = enabled ? '启用文档中' : '禁用文档中';
+      try {
+        const response = await fetch(`/api/documents/${encodeURIComponent(activeDocumentId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled })
+        });
+        await readJsonResponse(response);
+        await loadDocuments();
+        await loadDocumentDetail(activeDocumentId);
+      } catch (error) {
+        documentListStatus.textContent = `更新失败：${error.message}`;
+      }
+    }
+
+    async function deleteActiveDocument() {
+      if (!window.confirm('确认删除这个文档及其所有索引吗？')) return;
+      documentListStatus.textContent = '删除文档中';
+      try {
+        const response = await fetch(`/api/documents/${encodeURIComponent(activeDocumentId)}`, { method: 'DELETE' });
+        await readJsonResponse(response);
+        activeDocumentId = null;
+        documentDetail.innerHTML = '<div class="diag">文档已删除</div>';
+        await Promise.all([loadDocuments(), loadIndexStats(), loadImageIndexStats()]);
+      } catch (error) {
+        documentListStatus.textContent = `删除失败：${error.message}`;
+      }
+    }
+
+    async function reparseActiveDocument() {
+      documentListStatus.textContent = '创建重新解析任务中';
+      try {
+        const response = await fetch(`/api/documents/${encodeURIComponent(activeDocumentId)}/reparse`, { method: 'POST' });
+        const payload = await readJsonResponse(response);
+        currentJob = payload.job_id;
+        currentJobPayload = null;
+        switchPage('docs');
+        pollJob();
+      } catch (error) {
+        documentListStatus.textContent = `重新解析失败：${error.message}`;
+      }
+    }
+
+    async function reindexActiveDocument() {
+      documentListStatus.textContent = '创建重新入库任务中';
+      try {
+        const response = await fetch(`/api/documents/${encodeURIComponent(activeDocumentId)}/reindex`, { method: 'POST' });
+        const payload = await readJsonResponse(response);
+        currentIndexJob = payload.index_job_id;
+        switchPage('docs');
+        pollIndexJob();
+      } catch (error) {
+        documentListStatus.textContent = `重新入库失败：${error.message}`;
       }
     }
 
@@ -1788,6 +2458,223 @@ HTML_PAGE = r"""<!doctype html>
       content.innerHTML = `<h2>以图搜图结果</h2><div class="image-grid">${cards}</div>`;
     }
 
+    async function loadVoiceStatus() {
+      try {
+        const response = await fetch('/api/voice/status');
+        const payload = await readJsonResponse(response);
+        voiceStatusPayload = payload;
+        voiceMicBtn.disabled = !payload.stt_available;
+        autoSpeakBtn.disabled = !payload.tts_available;
+        voiceMicBtn.title = payload.stt_available ? `语音输入 / Whisper ${payload.stt_model || ''}` : `语音输入不可用：${(payload.errors || []).join('; ')}`;
+        autoSpeakBtn.title = payload.tts_available ? `自动朗读：${autoSpeakEnabled ? '开' : '关'} / ${payload.tts_voice || ''}` : `语音合成不可用：${(payload.errors || []).join('; ')}`;
+        if (payload.voice_available) {
+          chatStatus.textContent = `语音 ${payload.stt_available ? 'STT' : '-'} / ${payload.tts_available ? 'TTS' : '-'} 就绪`;
+        }
+      } catch (error) {
+        voiceMicBtn.disabled = true;
+        autoSpeakBtn.disabled = true;
+        voiceMicBtn.title = `语音状态读取失败：${error.message}`;
+        autoSpeakBtn.title = `语音状态读取失败：${error.message}`;
+      }
+      applyAutoSpeakState();
+    }
+
+    function applyAutoSpeakState() {
+      autoSpeakBtn.classList.toggle('enabled', autoSpeakEnabled);
+      autoSpeakBtn.textContent = autoSpeakEnabled ? '♫' : '♪';
+      autoSpeakBtn.title = `自动朗读：${autoSpeakEnabled ? '开' : '关'}`;
+    }
+
+    function toggleAutoSpeak() {
+      if (autoSpeakBtn.disabled) return;
+      autoSpeakEnabled = !autoSpeakEnabled;
+      localStorage.setItem(AUTO_SPEAK_STORAGE_KEY, autoSpeakEnabled ? '1' : '0');
+      if (!autoSpeakEnabled && currentVoiceAudio) {
+        currentVoiceAudio.pause();
+        currentVoiceAudio = null;
+      }
+      applyAutoSpeakState();
+    }
+
+    async function toggleVoiceRecording() {
+      if (isRecordingVoice) {
+        await stopVoiceRecording();
+      } else {
+        await startVoiceRecording();
+      }
+    }
+
+    async function startVoiceRecording() {
+      if (voiceMicBtn.disabled) return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        chatStatus.textContent = '当前浏览器不支持麦克风录音';
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        const audioContext = new AudioContextClass();
+        const source = audioContext.createMediaStreamSource(stream);
+        const processor = audioContext.createScriptProcessor(4096, 1, 1);
+        const chunks = [];
+        processor.onaudioprocess = event => {
+          chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+        };
+        source.connect(processor);
+        processor.connect(audioContext.destination);
+        voiceRecorder = { stream, audioContext, source, processor, chunks, sampleRate: audioContext.sampleRate };
+        isRecordingVoice = true;
+        voiceMicBtn.classList.add('recording');
+        voiceMicBtn.textContent = '■';
+        chatSendBtn.disabled = true;
+        chatStatus.textContent = '录音中，再次点击停止';
+        voiceStopTimer = setTimeout(() => stopVoiceRecording(), 10000);
+      } catch (error) {
+        chatStatus.textContent = `麦克风启动失败：${error.message}`;
+      }
+    }
+
+    async function stopVoiceRecording() {
+      if (!voiceRecorder) return;
+      clearTimeout(voiceStopTimer);
+      const recorder = voiceRecorder;
+      voiceRecorder = null;
+      isRecordingVoice = false;
+      voiceMicBtn.classList.remove('recording');
+      voiceMicBtn.textContent = '◉';
+      chatStatus.textContent = '语音识别中';
+      try {
+        recorder.processor.disconnect();
+        recorder.source.disconnect();
+        recorder.stream.getTracks().forEach(track => track.stop());
+        await recorder.audioContext.close();
+        const merged = mergeAudioChunks(recorder.chunks);
+        if (!merged.length) {
+          chatStatus.textContent = '没有检测到语音';
+          chatSendBtn.disabled = false;
+          return;
+        }
+        const wav = encodeWav(downsampleAudio(merged, recorder.sampleRate, 16000), 16000);
+        const form = new FormData();
+        form.append('audio', new Blob([wav], { type: 'audio/wav' }), 'recording.wav');
+        const response = await fetch('/api/voice/stt', { method: 'POST', body: form });
+        const payload = await readJsonResponse(response);
+        const text = (payload.text || '').trim();
+        if (!text) {
+          chatStatus.textContent = '没有识别到内容';
+          chatSendBtn.disabled = false;
+          return;
+        }
+        chatInput.value = text;
+        chatStatus.textContent = `已识别：${text}`;
+        await sendChatMessage();
+      } catch (error) {
+        chatStatus.textContent = `语音识别失败：${error.message}`;
+        chatSendBtn.disabled = false;
+      }
+    }
+
+    function mergeAudioChunks(chunks) {
+      const length = chunks.reduce((total, chunk) => total + chunk.length, 0);
+      const merged = new Float32Array(length);
+      let offset = 0;
+      chunks.forEach(chunk => {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      });
+      return merged;
+    }
+
+    function downsampleAudio(buffer, inputSampleRate, outputSampleRate) {
+      if (outputSampleRate === inputSampleRate) return buffer;
+      const ratio = inputSampleRate / outputSampleRate;
+      const length = Math.round(buffer.length / ratio);
+      const output = new Float32Array(length);
+      for (let index = 0; index < length; index += 1) {
+        const start = Math.floor(index * ratio);
+        const end = Math.min(Math.floor((index + 1) * ratio), buffer.length);
+        let sum = 0;
+        for (let cursor = start; cursor < end; cursor += 1) sum += buffer[cursor];
+        output[index] = sum / Math.max(1, end - start);
+      }
+      return output;
+    }
+
+    function encodeWav(samples, sampleRate) {
+      const buffer = new ArrayBuffer(44 + samples.length * 2);
+      const view = new DataView(buffer);
+      writeAscii(view, 0, 'RIFF');
+      view.setUint32(4, 36 + samples.length * 2, true);
+      writeAscii(view, 8, 'WAVE');
+      writeAscii(view, 12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeAscii(view, 36, 'data');
+      view.setUint32(40, samples.length * 2, true);
+      let offset = 44;
+      for (let index = 0; index < samples.length; index += 1, offset += 2) {
+        const sample = Math.max(-1, Math.min(1, samples[index]));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      }
+      return buffer;
+    }
+
+    function writeAscii(view, offset, value) {
+      for (let index = 0; index < value.length; index += 1) {
+        view.setUint8(offset + index, value.charCodeAt(index));
+      }
+    }
+
+    function wireAssistantVoiceControls(node, text) {
+      const button = node.querySelector('.speak-btn');
+      if (!button) return;
+      button.disabled = !voiceStatusPayload?.tts_available;
+      button.addEventListener('click', () => playTTS(text, button));
+    }
+
+    async function playTTS(text, button = null) {
+      const cleaned = (text || '').trim();
+      if (!cleaned) return;
+      if (currentVoiceAudio) {
+        currentVoiceAudio.pause();
+        currentVoiceAudio = null;
+      }
+      if (button) {
+        button.disabled = true;
+        button.textContent = '...';
+      }
+      try {
+        const response = await fetch('/api/voice/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: cleaned })
+        });
+        const payload = await readJsonResponse(response);
+        const audio = new Audio(`data:audio/${payload.format || 'mp3'};base64,${payload.audio}`);
+        currentVoiceAudio = audio;
+        await audio.play();
+        chatStatus.textContent = '正在朗读回答';
+        audio.onended = () => {
+          currentVoiceAudio = null;
+          if (button) {
+            button.disabled = false;
+            button.textContent = '♪';
+          }
+        };
+      } catch (error) {
+        chatStatus.textContent = `语音合成失败：${error.message}`;
+        if (button) {
+          button.disabled = false;
+          button.textContent = '♪';
+        }
+      }
+    }
+
     async function sendChatMessage() {
       const query = chatInput.value.trim();
       if (!query) return;
@@ -1811,10 +2698,12 @@ HTML_PAGE = r"""<!doctype html>
           onMeta: event => {
             const retrieval = event.retrieval || {};
             const route = retrieval.intent?.route || retrieval.reason || 'routing';
+            const quality = retrieval.quality?.level ? ` / retrieval ${retrieval.quality.level}` : '';
+            const secondPass = retrieval.second_pass?.triggered ? ' / second pass' : '';
             const historyText = retrieval.history_rounds !== undefined
               ? ` / history ${retrieval.history_rounds}/${retrieval.router_history_rounds ?? '-'}`
               : '';
-            chatStatus.textContent = `${event.model || 'deepseek-v4-flash'} / ${route}${historyText} / 正在生成`;
+            chatStatus.textContent = `${event.model || 'deepseek-v4-flash'} / ${route}${quality}${secondPass}${historyText} / 正在生成`;
           },
           onDelta: text => {
             streamedText += text;
@@ -1822,16 +2711,23 @@ HTML_PAGE = r"""<!doctype html>
             chatMessages.scrollTop = chatMessages.scrollHeight;
           },
           onFinal: result => {
+            const answerText = result.answer || streamedText;
             assistantNode.innerHTML = `
-              <div>${formatAnswerText(result.answer || streamedText)}</div>
+              <div class="chat-message-tools"><button class="secondary speak-btn" title="朗读回答">♪</button></div>
+              <div>${formatAnswerText(answerText)}</div>
+              ${renderAnswerProvenance(result)}
               ${renderAnswerCitations(result)}
             `;
+            wireAssistantVoiceControls(assistantNode, answerText);
+            if (autoSpeakEnabled && voiceStatusPayload?.tts_available) playTTS(answerText);
             const retrieval = result.retrieval || {};
             const route = retrieval.intent?.route || retrieval.reason || 'done';
+            const quality = retrieval.quality?.level ? ` / retrieval ${retrieval.quality.level}` : '';
+            const secondPass = retrieval.second_pass?.triggered ? ' / second pass' : '';
             const historyText = retrieval.history_rounds !== undefined
               ? ` / history ${retrieval.history_rounds}/${retrieval.router_history_rounds ?? '-'}`
               : '';
-            chatStatus.textContent = `${result.model || 'deepseek-v4-flash'} / ${route} / confidence ${result.confidence || 'low'} / citations ${(result.citations || []).length}${historyText}`;
+            chatStatus.textContent = `${result.model || 'deepseek-v4-flash'} / ${route}${quality}${secondPass} / confidence ${result.confidence || 'low'} / citations ${(result.citations || []).length}${historyText}`;
           },
           onError: detail => {
             throw new Error(detail || '流式生成失败');
@@ -1858,11 +2754,14 @@ HTML_PAGE = r"""<!doctype html>
 
     function appendChatAnswer(payload) {
       const citations = payload.citations || [];
+      const answerText = payload.answer || '';
       const html = `
-        <div>${formatAnswerText(payload.answer || '')}</div>
+        <div class="chat-message-tools"><button class="secondary speak-btn" title="朗读回答">♪</button></div>
+        <div>${formatAnswerText(answerText)}</div>
         ${renderAnswerCitations(payload)}
       `;
-      appendChatMessage('assistant', html);
+      const node = appendChatMessage('assistant', html);
+      wireAssistantVoiceControls(node, answerText);
     }
 
     async function readAnswerStream(response, handlers) {
@@ -1954,6 +2853,8 @@ HTML_PAGE = r"""<!doctype html>
           </div>
           <div class="answer-text">${formatAnswerText(payload.answer || '')}</div>
         </div>
+        ${renderAnswerProvenance(payload)}
+        ${renderRetrievalQuality(retrieval)}
         <h2>引用来源</h2>
         ${renderAnswerCitations(payload) || '<div class="diag">本地直答，无需引用来源。</div>'}
         <h2>上下文证据</h2>
@@ -1965,7 +2866,57 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     function formatAnswerText(value) {
-      return escapeHtml(value || '').replace(/\n/g, '<br>');
+      return escapeHtml(value || '')
+        .replace(/\[(\d+)\]/g, '<span class="inline-citation">[$1]</span>')
+        .replace(/\n/g, '<br>');
+    }
+
+    function renderAnswerProvenance(payload) {
+      const retrieval = payload.retrieval || {};
+      if (retrieval.bypassed) return '';
+      const citations = payload.citations || [];
+      const quality = retrieval.quality || {};
+      const secondPass = retrieval.second_pass || {};
+      const citationText = citations.length
+        ? citations.map(citation => `[${citation.id}] ${citation.source_name || 'unknown'} / ${locationText(citation)}`).join('；')
+        : '没有可展示引用';
+      const retryText = secondPass.triggered ? `已触发二次检索：${(secondPass.reasons || []).join(', ') || 'low_retrieval_quality'}` : '未触发二次检索';
+      return `
+        <div class="provenance-line">
+          检索质量 ${escapeHtml(quality.level || '-')} / ${escapeHtml(retryText)}<br>
+          来源：${escapeHtml(citationText)}
+        </div>
+      `;
+    }
+
+    function renderRetrievalQuality(retrieval) {
+      if (!retrieval || retrieval.bypassed) return '';
+      const quality = retrieval.quality || {};
+      const first = retrieval.first_pass_quality || {};
+      const second = retrieval.second_pass || {};
+      const metrics = quality.metrics || {};
+      return `
+        <div class="section">
+          <div class="section-head">
+            <span>检索质量</span>
+            <span>${escapeHtml(quality.level || '-')} ${second.triggered ? '/ 二次检索' : ''}</span>
+          </div>
+          <div class="rank-grid">
+            <div class="rank-cell">top rerank<b>${formatMetric(metrics.top_rerank_score)}</b></div>
+            <div class="rank-cell">top RRF<b>${formatMetric(metrics.top_rrf_score)}</b></div>
+            <div class="rank-cell">matched ratio<b>${formatMetric(metrics.top_matched_token_ratio)}</b></div>
+            <div class="rank-cell">route count<b>${formatMetric(metrics.top_route_count)}</b></div>
+            <div class="rank-cell">retrieval source<b>${escapeHtml(metrics.top_retrieval_source || '-')}</b></div>
+            <div class="rank-cell">hybrid count<b>${formatMetric(metrics.hybrid_count)}</b></div>
+          </div>
+          <div class="match-body">
+            <b>reasons</b>
+            ${renderTokenList(quality.reasons || [])}
+            ${second.triggered ? `<b>second pass query</b><pre>${escapeHtml(second.query || '')}</pre>` : ''}
+            ${first.level ? `<b>first pass</b><div>${escapeHtml(first.level)} / ${(first.reasons || []).map(escapeHtml).join(', ')}</div>` : ''}
+          </div>
+        </div>
+      `;
     }
 
     function renderCitations(citations) {
@@ -1977,11 +2928,22 @@ HTML_PAGE = r"""<!doctype html>
           <div class="citation-badge">[${escapeHtml(citation.id)}]</div>
           <b>${escapeHtml(citation.source_name || '')}</b>
           <span>${escapeHtml(citation.heading_path || citation.heading || '')}</span>
-          <span>page ${escapeHtml(citation.page || '-')} / section ${escapeHtml(citation.section_index ?? '-')} / chunk ${escapeHtml(citation.chunk_index ?? '-')}</span>
+          <span>${escapeHtml(locationText(citation))}</span>
+          <div class="citation-meta">
+            <span>${escapeHtml(citation.retrieval_source || 'unknown')}</span>
+            <span>rerank ${formatMetric(citation.rerank_score)}</span>
+            <span>RRF ${formatMetric(citation.rrf_score ?? citation.score)}</span>
+            <span>match ${formatMetric(citation.matched_token_ratio)}</span>
+            <span>routes ${formatMetric(citation.route_count)}</span>
+          </div>
           <code>${escapeHtml(citation.chunk_id || '')}</code>
           <p>${escapeHtml(citation.quote || '')}</p>
         </div>
       `).join('')}</div>`;
+    }
+
+    function locationText(item) {
+      return `page ${item.page || '-'} / section ${item.section_index ?? '-'} / chunk ${item.chunk_index ?? '-'}`;
     }
 
     function renderAnswerCitations(payload) {
@@ -2001,6 +2963,13 @@ HTML_PAGE = r"""<!doctype html>
           <div class="match-body">
             <b>${escapeHtml(item.heading_path || item.heading || '')}</b>
             <div>${escapeHtml(item.chunk_id || '')}</div>
+            <div class="citation-meta">
+              <span>${escapeHtml(item.metadata?.retrieval_source || 'unknown')}</span>
+              <span>rerank ${formatMetric(item.metadata?.rerank_score)}</span>
+              <span>RRF ${formatMetric(item.metadata?.rrf_score ?? item.score)}</span>
+              <span>match ${formatMetric(item.metadata?.matched_token_ratio)}</span>
+              <span>routes ${formatMetric(item.metadata?.route_count)}</span>
+            </div>
           </div>
           <pre>${escapeHtml(item.text || '')}</pre>
         </div>
@@ -2252,6 +3221,7 @@ HTML_PAGE = r"""<!doctype html>
         updateIndexButtonState();
         updateImageIndexButtonState();
         maybeStartAutoIndexing();
+        loadDocuments();
       }
     }
 

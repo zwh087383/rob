@@ -424,6 +424,52 @@ def test_search_with_rewrite_falls_back_without_deepseek_key(tmp_path) -> None:
     assert hits[0].text == "alpha content"
 
 
+def test_document_disable_and_delete_control_search_indexes(tmp_path) -> None:
+    store = InMemoryVectorStore()
+    manifest = IndexManifest(tmp_path / "index.sqlite3")
+    bm25_index = BM25Index(tmp_path / "bm25.sqlite3")
+    sparse_index = SparseVectorIndex(tmp_path / "sparse.sqlite3")
+    service = IndexingService(
+        settings_store=SettingsStore(tmp_path / "settings.json"),
+        vector_store=store,
+        manifest=manifest,
+        embedding_client=FakeEmbeddingClient(),
+        bm25_index=bm25_index,
+        sparse_embedding_client=FakeSparseEmbeddingClient(),
+        sparse_index=sparse_index,
+    )
+    document = ParsedDocument(
+        source=str(tmp_path / "managed.md"),
+        source_name="managed.md",
+        backend="auto",
+        chunks=[DocumentChunk(id="alpha", text="alpha managed content", metadata={"chunk_index": 0})],
+        metadata={"file_sha256": "managed123"},
+    )
+
+    indexed = service.index_document(document)
+    assert service.search("alpha", top_k=1)
+
+    disabled = service.set_document_enabled(indexed.document_id, False)
+    assert disabled is not None
+    assert disabled.enabled is False
+    assert service.search("alpha", top_k=1) == []
+
+    enabled = service.set_document_enabled(indexed.document_id, True)
+    assert enabled is not None
+    assert enabled.enabled is True
+    assert service.search("alpha", top_k=1)
+
+    deleted = service.delete_document(indexed.document_id)
+
+    assert deleted["text_vectors"] == 1
+    assert deleted["bm25_chunks"] == 1
+    assert deleted["sparse_chunks"] == 1
+    assert store.count() == 0
+    assert bm25_index.count() == 0
+    assert sparse_index.count() == 0
+    assert manifest.get_document(indexed.document_id) is None
+
+
 def test_index_document_requires_api_key_without_injected_embedding_client(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     service = IndexingService(

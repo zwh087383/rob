@@ -25,6 +25,9 @@ class VectorStore(Protocol):
     def list_all(self) -> list[SearchResult]:
         ...
 
+    def delete_where(self, where: dict[str, Any]) -> int:
+        ...
+
     def count(self) -> int:
         ...
 
@@ -108,6 +111,16 @@ class ChromaVectorStore:
             )
         return items
 
+    def delete_where(self, where: dict[str, Any]) -> int:
+        if not where:
+            return 0
+        result = self._collection.get(where=_clean_metadata(where), include=[])
+        ids = [str(item_id) for item_id in result.get("ids", [])]
+        if not ids:
+            return 0
+        self._collection.delete(ids=ids)
+        return len(ids)
+
 
 class InMemoryVectorStore:
     def __init__(self, collection_name: str = "rag_chunks") -> None:
@@ -146,6 +159,16 @@ class InMemoryVectorStore:
             SearchResult(id=item_id, text=text, score=0.0, metadata=dict(metadata))
             for item_id, (text, _embedding, metadata) in self._items.items()
         ]
+
+    def delete_where(self, where: dict[str, Any]) -> int:
+        if not where:
+            return 0
+        deleted = 0
+        for item_id, (_text, _embedding, metadata) in list(self._items.items()):
+            if all(metadata.get(key) == value for key, value in where.items()):
+                del self._items[item_id]
+                deleted += 1
+        return deleted
 
 
 def _clean_metadata(metadata: dict[str, Any]) -> dict[str, str | int | float | bool]:

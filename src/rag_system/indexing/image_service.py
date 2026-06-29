@@ -6,7 +6,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rag_system.indexing.document_ids import document_id_for_document
 from rag_system.indexing.image_embeddings import ImageEmbeddingClient, QwenImageEmbeddingClient
+from rag_system.indexing.manifest import IndexManifest
 from rag_system.indexing.models import ImageIndexStats, ImageIndexingResult, ImageSearchResult
 from rag_system.indexing.store import ChromaVectorStore, VectorStore
 from rag_system.parsing.models import ParsedDocument
@@ -22,6 +24,7 @@ class ImageIndexingService:
         settings_store: SettingsStore | None = None,
         vector_store: VectorStore | None = None,
         embedding_client: ImageEmbeddingClient | None = None,
+        manifest: IndexManifest | None = None,
         index_dir: Path | str = Path("data/index"),
         collection_name: str = "rag_images",
     ) -> None:
@@ -30,6 +33,7 @@ class ImageIndexingService:
         self.collection_name = collection_name
         self.vector_store = vector_store
         self.embedding_client = embedding_client
+        self.manifest = manifest or IndexManifest(self.index_dir / "index.sqlite3")
 
     def index_document_images(self, document: ParsedDocument) -> ImageIndexingResult:
         candidates = self._image_candidates(document)
@@ -60,6 +64,14 @@ class ImageIndexingService:
         vector_store = self._vector_store()
         vector_store.upsert(ids=ids, texts=documents, embeddings=vectors, metadatas=metadatas)
         indexed_at = datetime.now(UTC).isoformat()
+        document_id = str(candidates[0].get("document_id") or "")
+        if document_id:
+            self.manifest.update_image_index(
+                document_id,
+                image_count=len(candidates),
+                image_vector_count=len(vectors),
+                status="success",
+            )
         return ImageIndexingResult(
             status="success",
             image_count=len(candidates),
@@ -77,7 +89,8 @@ class ImageIndexingService:
         vectors = embedding_client.embed_images([Path(image_path)])
         if not vectors:
             return []
-        return self._to_image_results(self._vector_store().query(vectors[0], top_k=top_k))
+        expanded_top_k = min(max(top_k * 4, top_k), 80)
+        return self._to_image_results(self._vector_store().query(vectors[0], top_k=expanded_top_k), top_k=top_k)
 
     def search_by_text(self, query: str, top_k: int = 5) -> list[ImageSearchResult]:
         cleaned = query.strip()
@@ -87,7 +100,8 @@ class ImageIndexingService:
         vectors = embedding_client.embed_texts([cleaned])
         if not vectors:
             return []
-        return self._to_image_results(self._vector_store().query(vectors[0], top_k=top_k))
+        expanded_top_k = min(max(top_k * 4, top_k), 80)
+        return self._to_image_results(self._vector_store().query(vectors[0], top_k=expanded_top_k), top_k=top_k)
 
     def stats(self) -> ImageIndexStats:
         settings = self.settings_store.load()
@@ -98,6 +112,39 @@ class ImageIndexingService:
             model=settings.image_embedding_model,
             dimensions=settings.image_embedding_dimensions,
         )
+
+    def delete_document_images(self, document_id: str) -> dict[str, Any]:
+        deleted = {"document_id": document_id, "image_vectors": 0}
+        try:
+            deleted["image_vectors"] = self._vector_store().delete_where({"document_id": document_id})
+        except RuntimeError:
+            deleted["image_vectors"] = 0
+        self.manifest.update_image_index(
+            document_id,
+            image_count=0,
+            image_vector_count=0,
+            status="deleted",
+        )
+        return deleted
+
+    def list_document_images(self, document_id: str) -> list[dict[str, Any]]:
+        try:
+            items = self._vector_store().list_all()
+        except RuntimeError:
+            return []
+        images = []
+        for item in items:
+            if str(item.metadata.get("document_id") or "") != document_id:
+                continue
+            images.append(
+                {
+                    "id": item.id,
+                    "text": item.text,
+                    "metadata": item.metadata,
+                    "image_data_url": None,
+                }
+            )
+        return images
 
     def _image_candidates(self, document: ParsedDocument) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
@@ -147,8 +194,10 @@ class ImageIndexingService:
         metadata: dict[str, Any],
     ) -> dict[str, Any]:
         image_sha256 = _file_sha256(image_path)
+        document_id = document_id_for_document(document)
         return {
             "image_id": _image_id(document, image_sha256),
+            "document_id": document_id,
             "image_sha256": image_sha256,
             "image_path": str(image_path),
             "source": document.source,
@@ -183,9 +232,13 @@ class ImageIndexingService:
         except RuntimeError:
             return 0
 
-    def _to_image_results(self, results: list[Any]) -> list[ImageSearchResult]:
+    def _to_image_results(self, results: list[Any], *, top_k: int) -> list[ImageSearchResult]:
+        disabled_document_ids = self.manifest.disabled_document_ids()
         image_results: list[ImageSearchResult] = []
         for result in results:
+            document_id = str(result.metadata.get("document_id") or "")
+            if document_id and document_id in disabled_document_ids:
+                continue
             image_path = str(result.metadata.get("image_path") or "")
             image_results.append(
                 ImageSearchResult(
@@ -195,7 +248,7 @@ class ImageIndexingService:
                     metadata=dict(result.metadata),
                 )
             )
-        return image_results
+        return image_results[: max(1, top_k)]
 
 
 def image_indexing_result_to_dict(result: ImageIndexingResult) -> dict[str, Any]:
@@ -211,5 +264,5 @@ def _file_sha256(path: Path) -> str:
 
 
 def _image_id(document: ParsedDocument, image_sha256: str) -> str:
-    raw = f"{document.source_name}:{image_sha256}"
+    raw = f"{document_id_for_document(document)}:{image_sha256}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]

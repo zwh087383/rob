@@ -67,6 +67,7 @@ def build_context_text(evidence: list[EvidenceChunk]) -> str:
 
 
 def citation_from_evidence(item: EvidenceChunk) -> Citation:
+    metadata = item.metadata
     return Citation(
         id=item.id,
         source_name=item.source_name,
@@ -77,6 +78,12 @@ def citation_from_evidence(item: EvidenceChunk) -> Citation:
         section_index=item.section_index,
         chunk_index=item.chunk_index,
         score=item.score,
+        rrf_score=_optional_float(metadata.get("rrf_score")),
+        rerank_score=_optional_float(metadata.get("rerank_score")),
+        retrieval_source=str(metadata.get("retrieval_source") or ""),
+        matched_token_ratio=_optional_float(metadata.get("matched_token_ratio")),
+        matched_token_count=_optional_int(metadata.get("matched_token_count")),
+        route_count=_optional_int(metadata.get("route_count")),
         quote=_truncate_text(item.text, max_chars=260),
     )
 
@@ -94,6 +101,15 @@ def _optional_int(value: Any) -> int | None:
         return None
     try:
         return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_float(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
     except (TypeError, ValueError):
         return None
 

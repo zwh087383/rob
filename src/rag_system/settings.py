@@ -29,6 +29,9 @@ DEFAULT_RERANKER_MODEL = "qwen3-rerank"
 DEFAULT_CHUNK_SIZE = 2400
 DEFAULT_CHUNK_OVERLAP = 300
 DEFAULT_CONVERSATION_MAX_ROUNDS = 20
+DEFAULT_STT_MODEL = "base"
+DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+DEFAULT_TTS_RATE = "+0%"
 DASHSCOPE_API_KEY_ENV = "DASHSCOPE_API_KEY"
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
 
@@ -55,6 +58,9 @@ class AppSettings:
     chunk_size: int = DEFAULT_CHUNK_SIZE
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
     conversation_max_rounds: int = DEFAULT_CONVERSATION_MAX_ROUNDS
+    stt_model: str = DEFAULT_STT_MODEL
+    tts_voice: str = DEFAULT_TTS_VOICE
+    tts_rate: str = DEFAULT_TTS_RATE
     dashscope_api_key: str | None = field(default=None, repr=False)
     deepseek_api_key: str | None = field(default=None, repr=False)
     api_key_source: ApiKeySource = "none"
@@ -88,6 +94,9 @@ class AppSettings:
             "chunk_size": self.chunk_size,
             "chunk_overlap": self.chunk_overlap,
             "conversation_max_rounds": self.conversation_max_rounds,
+            "stt_model": self.stt_model,
+            "tts_voice": self.tts_voice,
+            "tts_rate": self.tts_rate,
             "has_api_key": self.has_api_key,
             "masked_api_key": mask_api_key(self.dashscope_api_key),
             "api_key_source": self.api_key_source,
@@ -147,6 +156,9 @@ class SettingsStore:
             chunk_size=int(saved["chunk_size"]),
             chunk_overlap=int(saved["chunk_overlap"]),
             conversation_max_rounds=int(saved["conversation_max_rounds"]),
+            stt_model=str(saved["stt_model"]),
+            tts_voice=str(saved["tts_voice"]),
+            tts_rate=str(saved["tts_rate"]),
             dashscope_api_key=api_key,
             deepseek_api_key=deepseek_api_key,
             api_key_source=api_key_source,
@@ -267,6 +279,9 @@ class SettingsStore:
                 payload.get("conversation_max_rounds"),
                 DEFAULT_CONVERSATION_MAX_ROUNDS,
             ),
+            "stt_model": _clean_text(payload.get("stt_model"), DEFAULT_STT_MODEL),
+            "tts_voice": _clean_text(payload.get("tts_voice"), DEFAULT_TTS_VOICE),
+            "tts_rate": _clean_text(payload.get("tts_rate"), DEFAULT_TTS_RATE),
         }
         try:
             normalised["chunk_size"], normalised["chunk_overlap"] = validate_chunking(

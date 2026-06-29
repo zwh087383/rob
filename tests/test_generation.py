@@ -33,6 +33,60 @@ class FakeIndexingService:
         return QueryRewriteResult(original_query=query, method="fallback", model="deepseek-v4-flash"), results
 
 
+class LowConfidenceThenBetterIndexingService:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    def search_with_rewrite(self, query: str, top_k: int):
+        self.calls.append((query, top_k))
+        if len(self.calls) == 1:
+            return QueryRewriteResult(
+                original_query=query,
+                rewritten_queries=["alpha weak rewrite"],
+                keywords=["alpha"],
+                method="deepseek",
+                model="deepseek-v4-flash",
+            ), [
+                SearchResult(
+                    id="weak-result",
+                    text="weak evidence text",
+                    score=0.01,
+                    metadata={
+                        "source_name": "weak.md",
+                        "chunk_id": "weak-chunk",
+                        "rerank_score": 0.05,
+                        "rrf_score": 0.01,
+                        "matched_token_ratio": 0.0,
+                        "matched_token_count": 0,
+                        "retrieval_source": "vector",
+                        "route_count": 1,
+                    },
+                )
+            ]
+        results = [
+            SearchResult(
+                id=f"better-{index}",
+                text=f"better evidence text {index}",
+                score=0.03 - index * 0.001,
+                metadata={
+                    "source_name": f"better-{index}.md",
+                    "chunk_id": f"better-chunk-{index}",
+                    "heading_path": f"Better {index}",
+                    "section_index": index,
+                    "chunk_index": index - 1,
+                    "rerank_score": 0.62 - index * 0.02,
+                    "rrf_score": 0.04 - index * 0.001,
+                    "matched_token_ratio": 0.5,
+                    "matched_token_count": 2,
+                    "retrieval_source": "hybrid",
+                    "route_count": 3,
+                },
+            )
+            for index in range(1, 6)
+        ]
+        return QueryRewriteResult(original_query=query, method="fallback", model="deepseek-v4-flash"), results
+
+
 class FakeAnswerClient:
     model = "deepseek-v4-flash"
 
@@ -105,6 +159,32 @@ def test_answer_generation_uses_top4_context_and_grounds_citations(tmp_path) -> 
     assert result.citations[0].chunk_id == "chunk-2"
     assert result.model == "deepseek-v4-flash"
     assert result.confidence == "high"
+
+
+def test_answer_generation_runs_second_pass_for_low_confidence_retrieval(tmp_path) -> None:
+    fake_index = LowConfidenceThenBetterIndexingService()
+    fake_answer = FakeAnswerClient()
+    service = AnswerGenerationService(
+        settings_store=SettingsStore(tmp_path / "settings.json"),
+        indexing_service=fake_index,
+        answer_client=fake_answer,
+        intent_router=FakeIntentRouter(),
+        context_top_k=4,
+    )
+
+    result = service.answer("alpha question", top_k=4)
+
+    assert len(fake_index.calls) == 2
+    assert fake_index.calls[0] == ("alpha question standalone", 4)
+    assert fake_index.calls[1][1] == 8
+    assert "第一次检索置信度偏低" in fake_index.calls[1][0]
+    assert result.retrieval["first_pass_quality"]["level"] == "low"
+    assert result.retrieval["second_pass"]["triggered"] is True
+    assert result.retrieval["quality"]["level"] == "high"
+    assert fake_answer.evidence_count == 4
+    assert result.evidence[0].source_name == "better-1.md"
+    assert result.citations[0].rerank_score == 0.58
+    assert result.citations[0].retrieval_source == "hybrid"
 
 
 def test_answer_generation_bypasses_retrieval_for_assistant_identity(tmp_path) -> None:

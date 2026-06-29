@@ -59,6 +59,12 @@ rag = [
     "jieba>=0.42.1",
     "requests>=2.31.0",
 ]
+voice = [
+    "openai-whisper>=20240930",
+    "edge-tts>=7.0.0",
+    "numpy>=1.24.0",
+    "torch>=2.0.0",
+]
 test = [
     "pytest>=8.0.0",
 ]

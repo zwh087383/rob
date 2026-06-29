@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from rag_system.indexing.bm25 import BM25Hit, BM25Index, matched_tokens, tokenize
+from rag_system.indexing.document_ids import document_id_for_document, file_sha256_for_document, text_hash
 from rag_system.indexing.embeddings import (
     AliyunEmbeddingClient,
     AliyunSparseEmbeddingClient,
@@ -60,6 +60,7 @@ class IndexingService:
 
     def index_document(self, document: ParsedDocument) -> IndexingResult:
         embedding_client = self._embedding_client()
+        self.manifest.record_parsed_document(document)
         prepared = self._prepare_chunks(document, embedding_client)
         if not prepared:
             raise ValueError(f"No non-empty chunks to index for {document.source_name}")
@@ -86,6 +87,8 @@ class IndexingService:
         source = document.source
         source_name = document.source_name
         file_sha256 = self._file_sha256(document)
+        file_size = int(document.metadata.get("file_size") or _safe_file_size(document.source))
+        file_type = str(document.metadata.get("suffix") or Path(document.source_name).suffix.lower())
         manifest_document = IndexedDocument(
             document_id=document_id,
             source=source,
@@ -96,6 +99,15 @@ class IndexingService:
             model=embedding_client.model,
             dimensions=embedding_client.dimensions,
             indexed_at=indexed_at,
+            file_type=file_type,
+            file_size=file_size,
+            status="indexed",
+            parse_status="success",
+            index_status="success",
+            bm25_count=bm25_count,
+            sparse_count=sparse_count,
+            cache_key=document.cache_key,
+            updated_at=indexed_at,
         )
         self.manifest.upsert_document(manifest_document)
         return IndexingResult(
@@ -132,10 +144,14 @@ class IndexingService:
         self._sync_bm25_from_vector_store_if_needed()
         self._sync_sparse_from_vector_store_if_needed()
         sparse_vectors = self._embed_sparse_queries(queries)
+        excluded_document_ids = self.manifest.disabled_document_ids()
         route_results: list[dict[str, Any]] = []
         for index, route_query in enumerate(queries):
             suffix = "original" if index == 0 else f"rewrite_{index}"
-            vector_candidates = self._vector_store().query(vectors[index], top_k=expanded_top_k)
+            vector_candidates = self._filter_searchable(
+                self._vector_store().query(vectors[index], top_k=expanded_top_k),
+                excluded_document_ids,
+            )
             route_results.append(
                 {
                     "route": f"vector_{suffix}",
@@ -144,7 +160,11 @@ class IndexingService:
                     "results": vector_candidates,
                 }
             )
-            _query_tokens, bm25_candidates = self._bm25_index().search(route_query, top_k=expanded_top_k)
+            _query_tokens, bm25_candidates = self._bm25_index().search(
+                route_query,
+                top_k=expanded_top_k,
+                excluded_document_ids=excluded_document_ids,
+            )
             route_results.append(
                 {
                     "route": f"bm25_{suffix}",
@@ -154,7 +174,11 @@ class IndexingService:
                 }
             )
             if index < len(sparse_vectors):
-                sparse_candidates = self._sparse_index().search(sparse_vectors[index], top_k=expanded_top_k)
+                sparse_candidates = self._sparse_index().search(
+                    sparse_vectors[index],
+                    top_k=expanded_top_k,
+                    excluded_document_ids=excluded_document_ids,
+                )
                 route_results.append(
                     {
                         "route": f"sparse_{suffix}",
@@ -195,6 +219,52 @@ class IndexingService:
     def list_documents(self) -> list[IndexedDocument]:
         return self.manifest.list_documents()
 
+    def get_document_detail(self, document_id: str) -> dict[str, Any] | None:
+        record = self.manifest.get_document(document_id)
+        if record is None:
+            return None
+        chunks = self._document_vector_chunks(document_id)
+        if not chunks:
+            chunks = [
+                {
+                    "id": hit.id,
+                    "text": hit.text,
+                    "metadata": hit.metadata,
+                    "tokens": hit.tokens[:120],
+                }
+                for hit in self._bm25_index().list_document_chunks(document_id)
+            ]
+        return {
+            "document": asdict(record),
+            "chunks": chunks,
+            "counts": {
+                "vector_count": len(self._document_vector_chunks(document_id)),
+                "bm25_count": self._bm25_index().count_document(document_id),
+                "sparse_count": self._sparse_index().count_document(document_id),
+            },
+        }
+
+    def set_document_enabled(self, document_id: str, enabled: bool) -> IndexedDocument | None:
+        return self.manifest.set_document_enabled(document_id, enabled)
+
+    def delete_document(self, document_id: str, *, remove_manifest: bool = True) -> dict[str, Any]:
+        deleted: dict[str, Any] = {
+            "document_id": document_id,
+            "text_vectors": 0,
+            "bm25_chunks": 0,
+            "sparse_chunks": 0,
+            "manifest": False,
+        }
+        try:
+            deleted["text_vectors"] = self._vector_store().delete_where({"document_id": document_id})
+        except RuntimeError:
+            deleted["text_vectors"] = 0
+        deleted["bm25_chunks"] = self._bm25_index().delete_document(document_id)
+        deleted["sparse_chunks"] = self._sparse_index().delete_document(document_id)
+        if remove_manifest:
+            deleted["manifest"] = self.manifest.delete_document(document_id)
+        return deleted
+
     def _prepare_chunks(
         self,
         document: ParsedDocument,
@@ -207,10 +277,10 @@ class IndexingService:
             text = chunk.text.strip()
             if not text:
                 continue
-            text_hash = self._text_hash(text)
-            if text_hash in seen_text_hashes:
+            text_hash_value = self._text_hash(text)
+            if text_hash_value in seen_text_hashes:
                 continue
-            seen_text_hashes.add(text_hash)
+            seen_text_hashes.add(text_hash_value)
             vector_id = self._vector_id(document_id, chunk.id, fallback_index)
             metadata = {
                 **chunk.metadata,
@@ -220,7 +290,7 @@ class IndexingService:
                 "source": document.source,
                 "source_name": document.source_name,
                 "file_sha256": self._file_sha256(document),
-                "text_hash": text_hash,
+                "text_hash": text_hash_value,
                 "model": embedding_client.model,
                 "dimensions": embedding_client.dimensions,
             }
@@ -236,18 +306,18 @@ class IndexingService:
         seen_hashes: dict[str, SearchResult] = {}
         duplicate_counts: dict[str, int] = {}
         for result in results:
-            text_hash = self._text_hash(result.text)
+            text_hash_value = self._text_hash(result.text)
             existing_duplicate_count = int(result.metadata.get("duplicate_count") or 1)
-            if text_hash in seen_hashes:
-                duplicate_counts[text_hash] = duplicate_counts.get(text_hash, 1) + existing_duplicate_count
+            if text_hash_value in seen_hashes:
+                duplicate_counts[text_hash_value] = duplicate_counts.get(text_hash_value, 1) + existing_duplicate_count
                 continue
             result.metadata = {
                 **result.metadata,
-                "text_hash": text_hash,
+                "text_hash": text_hash_value,
                 "duplicate_count": existing_duplicate_count,
             }
-            seen_hashes[text_hash] = result
-            duplicate_counts[text_hash] = existing_duplicate_count
+            seen_hashes[text_hash_value] = result
+            duplicate_counts[text_hash_value] = existing_duplicate_count
             deduped.append(result)
 
         for result in deduped:
@@ -512,6 +582,39 @@ class IndexingService:
         except RuntimeError:
             return 0
 
+    def _filter_searchable(
+        self,
+        results: list[SearchResult],
+        excluded_document_ids: set[str],
+    ) -> list[SearchResult]:
+        if not excluded_document_ids:
+            return results
+        filtered = []
+        for result in results:
+            document_id = str(result.metadata.get("document_id") or "")
+            if document_id and document_id in excluded_document_ids:
+                continue
+            filtered.append(result)
+        return filtered
+
+    def _document_vector_chunks(self, document_id: str) -> list[dict[str, Any]]:
+        try:
+            items = self._vector_store().list_all()
+        except RuntimeError:
+            return []
+        chunks = [
+            {
+                "id": item.id,
+                "text": item.text,
+                "score": item.score,
+                "metadata": item.metadata,
+            }
+            for item in items
+            if str(item.metadata.get("document_id") or "") == document_id
+        ]
+        chunks.sort(key=lambda item: str(item["metadata"].get("chunk_id") or item["id"]))
+        return chunks
+
     def _sync_bm25_from_vector_store_if_needed(self, vector_count: int | None = None) -> int:
         bm25_count = self._safe_bm25_count()
         vector_total = self._safe_vector_count() if vector_count is None else vector_count
@@ -597,25 +700,26 @@ class IndexingService:
             return []
 
     def _document_id(self, document: ParsedDocument) -> str:
-        file_sha256 = self._file_sha256(document)
-        payload = f"{document.source_name}:{file_sha256}"
-        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+        return document_id_for_document(document)
 
     def _vector_id(self, document_id: str, chunk_id: str, fallback_index: int) -> str:
         digest = hashlib.sha1(f"{document_id}:{chunk_id}:{fallback_index}".encode("utf-8")).hexdigest()[:20]
         return f"{document_id}:{digest}"
 
     def _file_sha256(self, document: ParsedDocument) -> str:
-        value = document.metadata.get("file_sha256")
-        if isinstance(value, str) and value:
-            return value
-        chunk_text = "\n".join(chunk.text for chunk in document.chunks)
-        return hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()
+        return file_sha256_for_document(document)
 
     def _text_hash(self, text: str) -> str:
-        normalised = re.sub(r"\s+", " ", text).strip()
-        return hashlib.sha1(normalised.encode("utf-8")).hexdigest()[:16]
+        return text_hash(text)
 
 
 def indexing_result_to_dict(result: IndexingResult) -> dict[str, Any]:
     return asdict(result)
+
+
+def _safe_file_size(path: Path | str) -> int:
+    try:
+        resolved = Path(path)
+        return resolved.stat().st_size if resolved.exists() else 0
+    except OSError:
+        return 0

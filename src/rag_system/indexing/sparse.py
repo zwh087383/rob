@@ -71,11 +71,18 @@ class SparseVectorIndex:
             )
         return len(rows)
 
-    def search(self, query_vector: SparseEmbedding, top_k: int = 5) -> list[SparseHit]:
+    def search(
+        self,
+        query_vector: SparseEmbedding,
+        top_k: int = 5,
+        *,
+        excluded_document_ids: set[str] | None = None,
+    ) -> list[SparseHit]:
         if not query_vector:
             return []
         query_map = _sparse_to_map(query_vector)
         query_tokens = {entry.index: entry.token for entry in query_vector}
+        excluded = excluded_document_ids or set()
         hits: list[SparseHit] = []
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -86,6 +93,9 @@ class SparseVectorIndex:
                 """
             ).fetchall()
         for row in rows:
+            metadata = _loads_json_dict(row["metadata_json"])
+            if str(metadata.get("document_id") or "") in excluded:
+                continue
             sparse_vector = _sparse_from_json(row["sparse_json"])
             score, matches = _dot_score(query_map, sparse_vector, query_tokens)
             if score <= 0:
@@ -95,7 +105,7 @@ class SparseVectorIndex:
                     id=str(row["id"]),
                     text=str(row["text"] or ""),
                     score=round(score, 6),
-                    metadata=_loads_json_dict(row["metadata_json"]),
+                    metadata=metadata,
                     matched_sparse=matches[:20],
                 )
             )
@@ -106,6 +116,16 @@ class SparseVectorIndex:
         with self._connect() as conn:
             row = conn.execute("select count(*) from sparse_chunks").fetchone()
         return int(row[0])
+
+    def count_document(self, document_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("select count(*) from sparse_chunks where document_id = ?", (document_id,)).fetchone()
+        return int(row[0])
+
+    def delete_document(self, document_id: str) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute("delete from sparse_chunks where document_id = ?", (document_id,))
+        return int(cursor.rowcount or 0)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:

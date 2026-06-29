@@ -41,6 +41,12 @@ class Citation:
     section_index: int | None = None
     chunk_index: int | None = None
     score: float = 0.0
+    rrf_score: float | None = None
+    rerank_score: float | None = None
+    retrieval_source: str = ""
+    matched_token_ratio: float | None = None
+    matched_token_count: int | None = None
+    route_count: int | None = None
     quote: str = ""
 
 
